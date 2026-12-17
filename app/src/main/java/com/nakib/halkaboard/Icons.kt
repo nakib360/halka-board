@@ -127,7 +127,7 @@ object Icons {
              color: Int, filled: Boolean = false) {
         val s = size / 24f
         stroke.color = color
-        stroke.strokeWidth = 1.9f * s
+        stroke.strokeWidth = 1.45f * s // normal Material weight, not bold
         fill.color = color
         canvas.save()
         canvas.translate(cx, cy)
@@ -135,8 +135,8 @@ object Icons {
         when (icon) {
             KbIcon.EMOJI -> {
                 canvas.drawCircle(0f, 0f, 9.2f, stroke)
-                canvas.drawCircle(-3.4f, -2.6f, 1.35f, fill)
-                canvas.drawCircle(3.4f, -2.6f, 1.35f, fill)
+                canvas.drawCircle(-3.4f, -2.6f, 1.05f, fill)
+                canvas.drawCircle(3.4f, -2.6f, 1.05f, fill)
                 arcRect.set(-5.2f, -3.4f, 5.2f, 6.4f)
                 canvas.drawArc(arcRect, 25f, 130f, false, stroke)
             }
