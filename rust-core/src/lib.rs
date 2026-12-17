@@ -25,7 +25,7 @@ fn common_word(w: &str) -> Option<&'static str> {
         "bondhu" => "বন্ধু", "manush" => "মানুষ", "desh" => "দেশ",
         "basa" => "বাসা", "bari" => "বাড়ি", "school" => "স্কুল",
         "porashona" => "পড়াশোনা", "boi" => "বই", "khabar" => "খাবার",
-        "pani" => "পানি", "cha" => "চা", "bhat" => "ভাত",
+        "pani" => "পানি", "bhat" => "ভাত",
         "sundor" => "সুন্দর", "boro" => "বড়", "choto" => "ছোট",
         "notun" => "নতুন", "purano" => "পুরানো", "prothom" => "প্রথম",
         "ses" => "শেষ", "shuru" => "শুরু", "majhe" => "মাঝে",
@@ -49,208 +49,142 @@ fn common_word(w: &str) -> Option<&'static str> {
     })
 }
 
-/// Real Avro phonetic rules. Capital letters carry meaning:
-/// T=ট Th=ঠ D=ড Dh=ঢ N=ণ S=শ Sh=ষ R=ড় Rh=ঢ় I=ঈ U=ঊ O=ও Y=য়
-/// Ng=ঙ NG=ঞ OI=ঐ OU=ঔ. Non-special capitals fall back to lowercase.
-///
-/// Consonant patterns, longest first. (pattern, bangla)
-const CONS: &[(&str, &str)] = &[
-    ("kkh", "ক্ষ"), ("kSh", "ক্ষ"), ("ksh", "ক্ষ"),
-    ("chh", "ছ"), ("Ng", "ঙ"), ("NG", "ঞ"),
-    ("kh", "খ"), ("gh", "ঘ"), ("ch", "চ"), ("jh", "ঝ"),
-    ("Th", "ঠ"), ("Dh", "ঢ"), ("Rh", "ঢ়"), ("Sh", "ষ"),
-    ("th", "থ"), ("dh", "ধ"), ("ph", "ফ"), ("bh", "ভ"), ("sh", "শ"),
-    ("k", "ক"), ("g", "গ"), ("c", "চ"), ("j", "জ"), ("z", "য"),
-    ("T", "ট"), ("D", "ড"), ("N", "ণ"), ("t", "ত"), ("d", "দ"),
-    ("n", "ন"), ("p", "প"), ("f", "ফ"), ("b", "ব"), ("v", "ভ"),
-    ("m", "ম"), ("r", "র"), ("R", "ড়"), ("l", "ল"), ("S", "শ"),
-    ("s", "স"), ("h", "হ"), ("Y", "য়"), ("q", "ক"), ("x", "ক্স"),
-];
+mod avro_data;
+use avro_data::{MatchType, Scope, CASE_SENSITIVE, CONSONANTS, PATTERNS, VOWELS};
 
-/// Vowel patterns: (pattern, independent form, dependent sign).
-/// `o` is special-cased (অ / inherent), so it is not in this table.
-const VOWELS: &[(&str, &str, &str)] = &[
-    ("rri", "ঋ", "ৃ"),
-    ("OI", "ঐ", "ৈ"), ("OU", "ঔ", "ৌ"), ("oi", "ঐ", "ৈ"), ("ou", "ঔ", "ৌ"),
-    ("ee", "ঈ", "ী"), ("oo", "উ", "ু"),
-    ("aa", "আ", "া"), ("ii", "ঈ", "ী"), ("uu", "ঊ", "ূ"),
-    ("a", "আ", "া"), ("i", "ই", "ি"), ("I", "ঈ", "ী"),
-    ("u", "উ", "ু"), ("U", "ঊ", "ূ"), ("e", "এ", "ে"), ("O", "ও", "ো"),
-];
-
-fn match_at<'a, T>(table: &'a [(&'a str, T)], s: &str) -> Option<(&'a str, &'a T)> {
-    table.iter().find(|(p, _)| s.starts_with(p)).map(|(p, v)| (*p, v))
+fn is_vowel(c: char) -> bool {
+    VOWELS.contains(c.to_ascii_lowercase())
+}
+fn is_consonant(c: char) -> bool {
+    CONSONANTS.contains(c.to_ascii_lowercase())
+}
+fn is_punctuation(c: char) -> bool {
+    !(is_vowel(c) || is_consonant(c))
+}
+fn is_exact(needle: &[char], hay: &[char], start: isize, end: isize, negative: bool) -> bool {
+    // Faithful to jsAvroPhonetic, including its strict `end < length` check.
+    let ok = start >= 0
+        && (end as usize) < hay.len()
+        && hay[start as usize..end as usize] == *needle;
+    ok ^ negative
 }
 
-fn is_cons_start(s: &str) -> bool {
-    // used for ref (rr) lookahead
-    match_at(CONS, s).is_some()
-        || s.starts_with('y') || s.starts_with('w')
-}
-
-/// Transliterate one roman word to Bangla (real Avro phonetic rules).
-pub fn transliterate_word(input: &str) -> String {
-    if input.is_empty() { return String::new(); }
-    // Common-word overrides only for exact lowercase input, so that
-    // capitals keep their Avro meaning (tumi=তুমি but Tumi=টুমি).
-    if input.chars().all(|c| !c.is_ascii_uppercase()) {
-        if let Some(w) = common_word(input) { return w.to_string(); }
-    }
-    let mut out = String::new();
-    let mut rest = input;
-    // prev_consonant: last emitted unit can take a kar / form a conjunct
-    let mut prev_consonant = false; // can take a kar sign
-    let mut conj_ok = false; // next consonant forms a conjunct
-    let mut ref_ok = false; // rr can still become ref after inherent o
-    let mut started = false;
-    let mut break_next = false; // backtick: break conjunct / force independent vowel
-    while !rest.is_empty() {
-        // --- special symbols ---
-        if rest.starts_with("t``") {
-            out.push_str("ৎ");
-            rest = &rest[3..];
-            prev_consonant = false; conj_ok = false; started = true; break_next = false;
-            continue;
-        }
-        if rest.starts_with(",,") {
-            if prev_consonant { out.push('্'); }
-            rest = &rest[2..];
-            prev_consonant = false; conj_ok = false; started = true; break_next = false;
-            continue;
-        }
-        let ch0 = rest.chars().next().unwrap();
-        match ch0 {
-            '`' => { break_next = true; rest = &rest[1..]; continue; }
-            ':' => { out.push('ঃ'); rest = &rest[1..];
-                     prev_consonant = false; conj_ok = false; started = true; continue; }
-            '^' => { out.push('ঁ'); rest = &rest[1..];
-                     prev_consonant = false; conj_ok = false; started = true; continue; }
-            '$' => { out.push('৳'); rest = &rest[1..];
-                     prev_consonant = false; conj_ok = false; started = true; continue; }
-            '.' => { out.push('।'); rest = &rest[1..];
-                     prev_consonant = false; conj_ok = false; started = true; continue; }
-            '0'..='9' => {
-                out.push(char::from_u32('০' as u32 + (ch0 as u32 - '0' as u32)).unwrap());
-                rest = &rest[1..];
-                prev_consonant = false; conj_ok = false; started = true; continue;
-            }
-            _ => {}
-        }
-        // --- ng = ং (never ঙ্গ; that is Ng+g / onggo) ---
-        if rest.starts_with("ng") && started {
-            out.push('ং');
-            rest = &rest[2..];
-            prev_consonant = false; conj_ok = false; break_next = false;
-            continue;
-        }
-        // --- ref: rr before a consonant = র্ (dhorrmo=ধর্ম) ---
-        if rest.starts_with("rr") && ref_ok && is_cons_start(&rest[2..]) {
-            out.push_str("র্");
-            rest = &rest[2..];
-            prev_consonant = false; conj_ok = false; // next consonant joins without extra hasant
-            break_next = false;
-            continue;
-        }
-        // --- ia after consonant = িয়া (samia=সামিয়া) ---
-        if prev_consonant && !break_next && rest.starts_with("ia") {
-            out.push_str("িয়া");
-            rest = &rest[2..];
-            prev_consonant = false; conj_ok = false; started = true;
-            continue;
-        }
-        // --- y: word start = ইয়, after consonant = য-ফলা, after vowel = য় ---
-        if rest.starts_with('y') {
-            if prev_consonant && !break_next {
-                out.push_str("্য");
-            } else if !started {
-                out.push_str("ইয়");
+/// The Avro Phonetic pattern engine, ported faithfully from
+/// jsAvroPhonetic (OmicronLab, MPL-1.1): patterns are tried in table
+/// order, first match wins, contextual rules (prefix/suffix vowel,
+/// consonant, punctuation, exact) decide the replacement.
+pub fn avro_parse(input: &str) -> String {
+    // fixString: keep case only for case-sensitive letters.
+    let fixed: Vec<char> = input
+        .chars()
+        .map(|c| {
+            if CASE_SENSITIVE.contains(c.to_ascii_lowercase()) {
+                c
             } else {
-                out.push_str("য়");
+                c.to_ascii_lowercase()
             }
-            rest = &rest[1..];
-            prev_consonant = true; conj_ok = false; started = true; break_next = false;
-            continue;
-        }
-        // --- w: after consonant = ব-ফলা, otherwise ওয় ---
-        if rest.starts_with('w') {
-            if prev_consonant && !break_next {
-                out.push_str("্ব");
-            } else {
-                out.push_str("ওয়");
-            }
-            rest = &rest[1..];
-            prev_consonant = true; conj_ok = false; started = true; break_next = false;
-            continue;
-        }
-        // --- rri = ঋ/ৃ (before r consonant matching) ---
-        if rest.starts_with("rri") {
-            if prev_consonant && !break_next { out.push_str("ৃ"); }
-            else { out.push_str("ঋ"); }
-            rest = &rest[3..];
-            prev_consonant = false; conj_ok = false; started = true; break_next = false;
-            continue;
-        }
-        // --- consonants ---
-        if let Some((pat, cons)) = match_at(CONS, rest) {
-            if conj_ok && !break_next {
-                // r after consonant is র-ফলা (্র) — same hasant mechanism
-                out.push('্');
-            }
-            out.push_str(cons);
-            rest = &rest[pat.len()..];
-            prev_consonant = true; conj_ok = true; ref_ok = true; started = true; break_next = false;
-            continue;
-        }
-        // --- vowels ---
-        if let Some((pat, indep, sign)) = VOWELS.iter()
-            .find(|(p, _, _)| rest.starts_with(p))
-            .map(|(p, i, s)| (*p, *i, *s))
-        {
-            if prev_consonant && !break_next {
-                out.push_str(sign);
-            } else {
-                out.push_str(indep);
-            }
-            rest = &rest[pat.len()..];
-            prev_consonant = false; conj_ok = false; ref_ok = false; started = true; break_next = false;
-            continue;
-        }
-        // --- inherent / অ : o ---
-        if rest.starts_with('o') {
-            if prev_consonant && !break_next {
-                // inherent vowel: silent (kemon=কেমন, bishwo=বিশ্ব)
-            } else {
-                out.push('অ');
-            }
-            rest = &rest[1..];
-            prev_consonant = false; conj_ok = false; started = true; break_next = false;
-            continue;
-        }
-        // --- non-special capital: fall back to lowercase reading ---
-        if ch0.is_ascii_uppercase() {
-            let lower = ch0.to_ascii_lowercase().to_string();
-            let mut owned = lower;
-            owned.push_str(&rest[1..]);
-            // re-parse from this point with the lowered letter; to avoid
-            // recursion complexity, transliterate the remainder as a fresh
-            // segment but keep conjunct state via a hasant when needed.
-            let seg = transliterate_word(&owned);
-            if conj_ok && !break_next && !seg.is_empty() {
-                // only conjunct if segment starts with a consonant letter
-                let first = seg.chars().next().unwrap();
-                if ('ক'..='হ').contains(&first) {
-                    out.push('্');
+        })
+        .collect();
+    let mut out = String::with_capacity(input.len() * 2);
+    let mut cur: isize = 0;
+    while (cur as usize) < fixed.len() {
+        let start = cur;
+        let mut matched = false;
+        for pattern in PATTERNS {
+            let find: Vec<char> = pattern.find.chars().collect();
+            let end = cur + find.len() as isize;
+            if end as usize <= fixed.len() && fixed[start as usize..end as usize] == find[..] {
+                let prev = start - 1;
+                for rule in pattern.rules {
+                    let mut replace = true;
+                    for m in rule.matches {
+                        let chk = if m.mtype == MatchType::Suffix { end } else { prev };
+                        let cond = match m.scope {
+                            Scope::Punctuation => {
+                                (chk < 0 && m.mtype == MatchType::Prefix)
+                                    || (chk as usize >= fixed.len() && m.mtype == MatchType::Suffix)
+                                    || (chk >= 0
+                                        && (chk as usize) < fixed.len()
+                                        && is_punctuation(fixed[chk as usize]))
+                            }
+                            Scope::Vowel => {
+                                ((chk >= 0 && m.mtype == MatchType::Prefix)
+                                    || ((chk as usize) < fixed.len()
+                                        && m.mtype == MatchType::Suffix))
+                                    && chk >= 0
+                                    && (chk as usize) < fixed.len()
+                                    && is_vowel(fixed[chk as usize])
+                            }
+                            Scope::Consonant => {
+                                ((chk >= 0 && m.mtype == MatchType::Prefix)
+                                    || ((chk as usize) < fixed.len()
+                                        && m.mtype == MatchType::Suffix))
+                                    && chk >= 0
+                                    && (chk as usize) < fixed.len()
+                                    && is_consonant(fixed[chk as usize])
+                            }
+                            Scope::Exact => {
+                                let needle: Vec<char> = m.value.chars().collect();
+                                let (s, e) = if m.mtype == MatchType::Suffix {
+                                    (end, end + needle.len() as isize)
+                                } else {
+                                    (start - needle.len() as isize, start)
+                                };
+                                // is_exact already applies the negative flag
+                                if !is_exact(&needle, &fixed, s, e, m.negative) {
+                                    replace = false;
+                                }
+                                // handled above; skip generic check
+                                true
+                            }
+                        };
+                        if m.scope != Scope::Exact && !(cond ^ m.negative) {
+                            replace = false;
+                            break;
+                        }
+                        if !replace {
+                            break;
+                        }
+                    }
+                    if replace {
+                        out.push_str(rule.replace);
+                        cur = end - 1;
+                        matched = true;
+                        break;
+                    }
                 }
+                if matched {
+                    break;
+                }
+                out.push_str(pattern.replace);
+                cur = end - 1;
+                matched = true;
+                break;
             }
-            out.push_str(&seg);
-            break;
         }
-        // unknown char: pass through
-        out.push(ch0);
-        rest = &rest[ch0.len_utf8()..];
-        prev_consonant = false; conj_ok = false; started = true; break_next = false;
+        if !matched {
+            out.push(fixed[cur as usize]);
+        }
+        cur += 1;
     }
     out
+}
+
+/// Transliterate one roman word: common-word overrides (exact lowercase
+/// only, so capitals keep their Avro meaning) on top of the faithful
+/// Avro pattern engine. Overrides fix everyday words whose spelling
+/// the pure phonetic scheme renders differently than people expect
+/// (acho -> আছো not আছ, dhaka -> ঢাকা not ধাকা, bhalo -> ভালো).
+pub fn transliterate_word(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    if input.chars().all(|c| !c.is_ascii_uppercase()) {
+        if let Some(w) = common_word(input) {
+            return w.to_string();
+        }
+    }
+    avro_parse(input)
 }
 
 /// Transliterate a full string, word by word, preserving separators.
@@ -261,11 +195,16 @@ pub fn transliterate(input: &str) -> String {
         if ch.is_ascii_alphanumeric() || matches!(ch, ',' | '`' | ':' | '^' | '$' | '.') {
             word.push(ch);
         } else {
-            if !word.is_empty() { out.push_str(&transliterate_word(&word)); word.clear(); }
+            if !word.is_empty() {
+                out.push_str(&transliterate_word(&word));
+                word.clear();
+            }
             out.push(ch);
         }
     }
-    if !word.is_empty() { out.push_str(&transliterate_word(&word)); }
+    if !word.is_empty() {
+        out.push_str(&transliterate_word(&word));
+    }
     out
 }
 
@@ -385,8 +324,8 @@ mod tests {
         assert_eq!(transliterate("N"), "ণ");
         assert_eq!(transliterate("S"), "শ");
         assert_eq!(transliterate("Sh"), "ষ");
-        assert_eq!(transliterate("R"), "ড়");
-        assert_eq!(transliterate("Rh"), "ঢ়");
+        assert_eq!(transliterate("R"), "\u{9dc}"); // ড়
+        assert_eq!(transliterate("Rh"), "\u{9dd}"); // ঢ়
         assert_eq!(transliterate("tumi"), "তুমি");
         assert_eq!(transliterate("Tumi"), "টুমি");
         assert_eq!(transliterate("bhalO"), "ভালো");
@@ -414,7 +353,8 @@ mod tests {
         assert_eq!(transliterate("ca^d"), "চাঁদ");
         assert_eq!(transliterate("hoThat``"), "হঠাৎ");
         assert_eq!(transliterate("boi"), "বই");
-        assert_eq!(transliterate("ou"), "ঔ");
+        assert_eq!(transliterate("OU"), "ঔ");
+        assert_eq!(transliterate("ou"), "অউ"); // reference: diphthong needs capitals OU
         assert_eq!(transliterate("OI"), "ঐ");
         assert_eq!(transliterate("rri"), "ঋ");
         assert_eq!(transliterate("krri"), "কৃ");
@@ -427,5 +367,96 @@ mod tests {
         let s = suggest("th");
         assert!(!s.is_empty());
         assert!(s.iter().all(|w| w.starts_with("th")));
+    }
+}
+
+// ---------- themes & settings model (pure Rust, shared by IME + app) ----------
+
+/// One keyboard theme: [bg, key, key_press, special, accent, popup, text, muted]
+/// as 0xAARRGGBB values. Definitions live in Rust so the IME and the
+/// settings UI can never disagree.
+pub struct Theme {
+    pub name: &'static str,
+    pub colors: [u32; 8],
+}
+
+pub const THEMES: &[Theme] = &[
+    Theme { name: "Midnight", colors: [0xFF101114, 0xFF2B2D33, 0xFF454A55, 0xFF1D1F24, 0xFFF5A623, 0xFF3A3E47, 0xFFF2F4F7, 0xFF9AA3B2] },
+    Theme { name: "AMOLED", colors: [0xFF000000, 0xFF16181C, 0xFF2A2E36, 0xFF0A0B0D, 0xFFF5A623, 0xFF22262E, 0xFFF2F4F7, 0xFF8A93A3] },
+    Theme { name: "Indigo Night", colors: [0xFF14102E, 0xFF2A2456, 0xFF423A7D, 0xFF1D1842, 0xFF8B7CFF, 0xFF352E66, 0xFFF0EEFF, 0xFFA79FD6] },
+    Theme { name: "Teal Ocean", colors: [0xFF07272B, 0xFF11444A, 0xFF1C646E, 0xFF0B343A, 0xFF2DD4BF, 0xFF17555E, 0xFFE6FFFA, 0xFF8FC7C0] },
+    Theme { name: "Sunset", colors: [0xFF241114, 0xFF42232A, 0xFF63353F, 0xFF331A20, 0xFFFF8A5C, 0xFF52303A, 0xFFFFF1E8, 0xFFD6A79A] },
+    Theme { name: "Light Clean", colors: [0xFFECEEF1, 0xFFFFFFFF, 0xFFD8DCE3, 0xFFDFE3E9, 0xFFF5A623, 0xFFFFFFFF, 0xFF17191D, 0xFF6B7280] },
+    Theme { name: "Glass", colors: [0xB3141519, 0xB32E3138, 0xCC4A4F59, 0xB3222429, 0xFFF5A623, 0xCC3A3E47, 0xFFF2F4F7, 0xFF9AA3B2] },
+];
+
+pub fn theme_colors(index: i32) -> String {
+    let t = THEMES.get(index.max(0) as usize).unwrap_or(&THEMES[0]);
+    t.colors.iter().map(|c| format!("{:08X}", c)).collect::<Vec<_>>().join(",")
+}
+
+/// Setting kinds for clamp_setting; ranges are the single source of truth.
+pub mod setting {
+    pub const HEIGHT_PCT: i32 = 0; // 85..120
+    pub const TEXT_PCT: i32 = 1; // 80..130
+    pub const BG_ALPHA: i32 = 2; // 40..100 (%)
+    pub const KEY_ALPHA: i32 = 3; // 40..100 (%)
+    pub const CORNER_DP: i32 = 4; // 0..20
+    pub const GAP_PCT: i32 = 5; // 0..200
+    pub const VIBRATION_MS: i32 = 6; // 0..40
+    pub const THEME: i32 = 7; // 0..themes-1
+}
+
+pub fn clamp_setting(kind: i32, value: i32) -> i32 {
+    let (lo, hi) = match kind {
+        setting::HEIGHT_PCT => (85, 120),
+        setting::TEXT_PCT => (80, 130),
+        setting::BG_ALPHA | setting::KEY_ALPHA => (40, 100),
+        setting::CORNER_DP => (0, 20),
+        setting::GAP_PCT => (0, 200),
+        setting::VIBRATION_MS => (0, 40),
+        setting::THEME => (0, THEMES.len() as i32 - 1),
+        _ => return value,
+    };
+    value.clamp(lo, hi)
+}
+
+/// Ease-out cubic used by keyboard animations (kept in Rust so the
+/// timing curve is defined once; Kotlin evaluates the same formula
+/// inline per frame to avoid JNI calls in the draw loop).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    1.0 - u * u * u
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_nakib_halkaboard_RustCore_themeColors(
+    env: JNIEnv, _class: JObject, index: i32,
+) -> JString {
+    unsafe { string_to_jstring(env, &theme_colors(index)) }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_nakib_halkaboard_RustCore_clampSetting(
+    _env: JNIEnv, _class: JObject, kind: i32, value: i32,
+) -> i32 {
+    clamp_setting(kind, value)
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+    #[test]
+    fn themes_and_clamps() {
+        assert_eq!(THEMES.len(), 7);
+        assert!(theme_colors(0).starts_with("FF101114"));
+        assert_eq!(theme_colors(99), theme_colors(0));
+        assert_eq!(clamp_setting(setting::HEIGHT_PCT, 200), 120);
+        assert_eq!(clamp_setting(setting::HEIGHT_PCT, 10), 85);
+        assert_eq!(clamp_setting(setting::BG_ALPHA, 0), 40);
+        assert_eq!(clamp_setting(setting::THEME, 99), 6);
+        assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-6);
     }
 }
