@@ -1,7 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.nakib.halkaboard" android:versionCode="6" android:versionName="0.5.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.nakib.halkaboard" android:versionCode="7" android:versionName="0.5.1">
 
     <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Lets us check a system speech recognizer exists (Android 11+
+         package visibility). Not a permission; voice itself runs in
+         the recognizer app, so no RECORD_AUDIO/INTERNET is needed. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+        </intent>
+    </queries>
 
     <application
         android:label="@string/app_name" android:icon="@drawable/ic_launcher"
@@ -17,6 +26,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Transparent trampoline that launches the system voice
+             recognizer for the IME and returns the result. -->
+        <activity
+            android:name=".VoiceInputActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service
             android:name=".HalkaImeService"

@@ -26,7 +26,8 @@ import kotlin.math.sqrt
  */
 enum class KbIcon {
     EMOJI, SHIFT, BACKSPACE, ENTER, SEARCH, SEND, DONE, NEXT, PREV, GLOBE,
-    RECENT, PERSON, PAW, FOOD, FLIGHT, SPORTS, OBJECTS, SYMBOLS, FLAG
+    RECENT, PERSON, PAW, FOOD, FLIGHT, SPORTS, OBJECTS, SYMBOLS, FLAG,
+    CLIPBOARD, SETTINGS, THEME, MIC, HASH, TRASH, CLOSE
 }
 
 object Icons {
@@ -60,6 +61,14 @@ object Icons {
         KbIcon.OBJECTS to arrayOf("p:M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5", "p:M9 18h6", "p:M10 22h4"), // lucide:lightbulb
         KbIcon.SYMBOLS to arrayOf("p:M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"), // lucide:heart
         KbIcon.FLAG to arrayOf("p:M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528"), // lucide:flag
+        // Toolbar / clipboard icons (Lucide geometry, same 1.75 stroke):
+        KbIcon.CLIPBOARD to arrayOf("p:M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2", "p:M9 2h6a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H9a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z"), // lucide:clipboard (rect x8 y2 w8 h4 rx1 as path)
+        KbIcon.SETTINGS to arrayOf("p:M21 4h-7", "p:M10 4H3", "p:M21 12h-9", "p:M8 12H3", "p:M21 20h-5", "p:M12 20H3", "p:M14 2v4", "p:M8 10v4", "p:M16 18v4"), // lucide:sliders-horizontal
+        KbIcon.THEME to arrayOf("c:12 12 10", "p:M12 18a6 6 0 0 0 0-12v12z"), // lucide:contrast
+        KbIcon.MIC to arrayOf("p:M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z", "p:M19 10v2a7 7 0 0 1-14 0v-2", "p:M12 19v3"), // lucide:mic
+        KbIcon.HASH to arrayOf("p:M4 9h16", "p:M4 15h16", "p:M10 3 8 21", "p:M16 3l-2 18"), // lucide:hash
+        KbIcon.TRASH to arrayOf("p:M3 6h18", "p:M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", "p:M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "p:M10 11v6", "p:M14 11v6"), // lucide:trash-2
+        KbIcon.CLOSE to arrayOf("p:M18 6 6 18", "p:m6 6 12 12"), // lucide:x
     )
 
     private val paths: Map<KbIcon, Path> by lazy {

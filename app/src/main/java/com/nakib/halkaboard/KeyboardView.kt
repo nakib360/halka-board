@@ -25,9 +25,25 @@ interface KeyListener {
     fun onLanguageToggle()
     /** Character shown in the key-press preview bubble for [text]. */
     fun previewText(text: String): String = text
+    // ---- toolbar / clipboard / space-swipe (0.5.1) ----
+    fun onOpenSettings() {}
+    fun onCycleTheme() {}
+    fun onVoiceInput() {}
+    fun onToggleNumberRow() {}
+    /** Clipboard panel opened: refresh items from the system clipboard. */
+    fun onClipboardOpen() {}
+    fun onClipboardPaste(text: String) {}
+    fun onClipboardDelete(text: String) {}
+    fun onClipboardClear() {}
+    /**
+     * Spacebar swipe: move cursor [steps] chars (negative = left).
+     * [removeSpace] is true on the first step of a swipe, when the
+     * space committed on touch-down must be taken back.
+     */
+    fun onCursorMove(steps: Int, removeSpace: Boolean) {}
 }
 
-enum class KbMode { ALPHA, SYMBOLS, EMOJI }
+enum class KbMode { ALPHA, SYMBOLS, EMOJI, CLIPBOARD }
 
 private class Key(
     val label: String,
@@ -60,9 +76,31 @@ class KeyboardView(context: Context) : View(context) {
     private var suggestions: List<String> = emptyList()
     private var composingPreview: String = ""
 
+    // toolbar press feedback (index into toolbarItems(), -1 = none)
+    private var toolbarPressed = -1
+    // clipboard panel state
+    private var clipboardItems: List<String> = emptyList()
+    private var clipScrollY = 0f
+    private var clipTouchActive = false
+    private var clipPointerId = -1
+    private var clipTouchStartY = 0f
+    private var clipScrollStart = 0f
+    private var clipMoved = 0f
+    private var clipPressedIndex = -1
+    private var clipLongPress: Runnable? = null
+    private var clipLongPressed = false
+    // spacebar swipe-to-move-cursor state
+    private var spacePointerId = -1
+    private var spaceStartX = 0f
+    private var spaceStepsSent = 0
+    private var spaceSwiped = false
+    // effective row height for the current mode (symbols stretch to
+    // fill the same total height as alpha+number-row)
+    private var curRowH = 56f
+
     private val density = resources.displayMetrics.density
     // geometry driven by user settings (see applySettings)
-    private var barH = 38f * density
+    private var barH = 42f * density
     private var rowH = 56f * density
     private var gapH = 3f * density   // horizontal half-gap unit
     private var gapV = 3.5f * density // vertical half-gap unit
@@ -203,6 +241,8 @@ class KeyboardView(context: Context) : View(context) {
         longPressRunnable = null
         toneLongPress?.let { handler.removeCallbacks(it) }
         toneLongPress = null
+        clipLongPress?.let { handler.removeCallbacks(it) }
+        clipLongPress = null
         if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) invalidate()
         altPopup = emptyList(); altSelected = -1; altPointerId = -1
         tonePopup = emptyList(); toneSelected = -1
@@ -217,10 +257,38 @@ class KeyboardView(context: Context) : View(context) {
             stopFling()
             if (emojiCategory == 0 && recentEmojis.isEmpty()) emojiCategory = 1
         }
+        if (m == KbMode.CLIPBOARD) {
+            clipScrollY = 0f
+            listener?.onClipboardOpen()
+        }
+        updateBarH()
         layoutKeys()
         requestLayout()
         modeAnimStart = nowMs(); kickAnimation()
         invalidate()
+    }
+
+    /** Clipboard history pushed by the IME service (newest first). */
+    fun setClipboardItems(items: List<String>) {
+        clipboardItems = items
+        clipScrollY = clipScrollY.coerceIn(0f, maxClipScroll())
+        if (mode == KbMode.CLIPBOARD) invalidate()
+    }
+
+    /** Auto-capitalize: arm one-shot shift (never overrides caps lock). */
+    fun setAutoShift() {
+        if (shiftState != 0) return
+        shiftState = 1
+        lastShiftTap = 0L // a manual shift tap now turns it off, not caps
+        shiftAnimStart = nowMs(); kickAnimation()
+        invalidate()
+    }
+
+    private fun totalRows(): Int = if (settings.numberRowOn) 5 else 4
+
+    private fun updateBarH() {
+        barH = if (settings.suggestionBarOn || settings.toolbarOn ||
+            mode == KbMode.EMOJI || mode == KbMode.CLIPBOARD) 42f * density else 0f
     }
 
     fun setBanglaMode(b: Boolean) {
@@ -236,7 +304,7 @@ class KeyboardView(context: Context) : View(context) {
         settings = s
         theme = KbTheme.load(s.themeIndex)
         accentColor = if (s.accentOverride != 0) s.accentOverride else theme.accent
-        barH = if (s.suggestionBarOn || mode == KbMode.EMOJI) 38f * density else 0f
+        updateBarH()
         rowH = 56f * density * s.heightPct / 100f
         gapH = 3f * density * s.gapPct / 100f
         gapV = 3.5f * density * s.gapPct / 100f
@@ -269,7 +337,7 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         val w = MeasureSpec.getSize(widthSpec)
-        setMeasuredDimension(w, (barH + 4 * rowH + gapV * 2).toInt())
+        setMeasuredDimension(w, (barH + totalRows() * rowH + gapV * 2).toInt())
     }
 
     // ---- layouts (precomputed rows; dynamic labels resolved at draw time) ----
@@ -278,14 +346,34 @@ class KeyboardView(context: Context) : View(context) {
             KbIcon.RECENT, KbIcon.EMOJI, KbIcon.PERSON, KbIcon.PAW, KbIcon.FOOD,
             KbIcon.FLIGHT, KbIcon.SPORTS, KbIcon.OBJECTS, KbIcon.SYMBOLS, KbIcon.FLAG
         )
+        // Long-press alternates: accented letters first, then one common
+        // symbol per letter (top row carries its digit, Gboard-style).
         val ALT = mapOf(
-            "a" to listOf("à", "á", "â", "ä", "ã", "å", "æ"),
-            "e" to listOf("è", "é", "ê", "ë"),
-            "i" to listOf("ì", "í", "î", "ï"),
-            "o" to listOf("ò", "ó", "ô", "ö", "õ", "ø"),
-            "u" to listOf("ù", "ú", "û", "ü"),
-            "n" to listOf("ñ"), "c" to listOf("ç"), "s" to listOf("ß", "ś"),
-            "y" to listOf("ý", "ÿ"), "l" to listOf("ł"), "z" to listOf("ź", "ż")
+            "q" to listOf("1"), "w" to listOf("2"),
+            "e" to listOf("è", "é", "ê", "ë", "3"),
+            "r" to listOf("4"), "t" to listOf("5"),
+            "y" to listOf("ý", "ÿ", "6"),
+            "u" to listOf("ù", "ú", "û", "ü", "7"),
+            "i" to listOf("ì", "í", "î", "ï", "8"),
+            "o" to listOf("ò", "ó", "ô", "ö", "õ", "ø", "9"),
+            "p" to listOf("0"),
+            "a" to listOf("à", "á", "â", "ä", "ã", "å", "æ", "@"),
+            "s" to listOf("ß", "ś", "$"), "d" to listOf("#"),
+            "f" to listOf("%"), "g" to listOf("&"), "h" to listOf("-"),
+            "j" to listOf("+"), "k" to listOf("("),
+            "l" to listOf("ł", ")"),
+            "z" to listOf("ź", "ż", "!"), "x" to listOf("?"),
+            "c" to listOf("ç", "/"), "v" to listOf(":"),
+            "b" to listOf(";"), "n" to listOf("ñ", "'"),
+            "m" to listOf("\"")
+        )
+        val BN_DIGITS = "০১২৩৪৫৬৭৮৯" // index = digit value
+        val NUMBER_ROW: List<Key> = listOf(
+            Key("1", "1", 1f, listOf("!")), Key("2", "2", 1f, listOf("@")),
+            Key("3", "3", 1f, listOf("#")), Key("4", "4", 1f, listOf("$")),
+            Key("5", "5", 1f, listOf("%")), Key("6", "6", 1f, listOf("^")),
+            Key("7", "7", 1f, listOf("&")), Key("8", "8", 1f, listOf("*")),
+            Key("9", "9", 1f, listOf("(")), Key("0", "0", 1f, listOf(")"))
         )
         fun letters(s: String): List<Key> =
             s.map { Key(it.toString(), it.toString(), 1f, ALT[it.toString()] ?: emptyList()) }
@@ -305,6 +393,7 @@ class KeyboardView(context: Context) : View(context) {
             listOf(Key("", "SHIFT", 1.5f)) + letters("zxcvbnm") + listOf(Key("", "DEL", 1.5f)),
             bottomRow("?123", "SYM")
         )
+        val ALPHA_ROWS_NUM: List<List<Key>> = listOf(NUMBER_ROW) + ALPHA_ROWS
         val SYM_ROWS: List<List<Key>> = listOf(
             keys(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")),
             keys(listOf("@", "#", "৳", "%", "&", "-", "+", "(", ")", "/")),
@@ -327,7 +416,7 @@ class KeyboardView(context: Context) : View(context) {
                 Key("EN", "LANG", 1.1f),
                 Key(",", ",", 0.9f),
                 Key("English", "SPACE", 4.6f),
-                Key(".", ".", 0.9f),
+                Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
                 Key("", "DEL", 1.5f),
                 Key("", "ENTER", 1.6f)
             )
@@ -335,17 +424,22 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun currentRows(): List<List<Key>> = when (mode) {
-        KbMode.ALPHA -> ALPHA_ROWS
+        KbMode.ALPHA -> if (settings.numberRowOn) ALPHA_ROWS_NUM else ALPHA_ROWS
         KbMode.SYMBOLS -> if (symbolPage2) SYM2_ROWS else SYM_ROWS
-        KbMode.EMOJI -> EMOJI_BOTTOM
+        KbMode.EMOJI, KbMode.CLIPBOARD -> EMOJI_BOTTOM
     }
 
     private fun layoutKeys() {
         placed.clear()
         if (width == 0) return
         val rows = currentRows()
-        // emoji mode: bottom row sits at the very bottom, grid above it
-        var y = if (mode == KbMode.EMOJI) height - rowH - gapV else barH + gapV
+        // Alpha/symbols stretch to the same total height (number row
+        // on = 5 rows) so switching pages never resizes the window.
+        // Emoji/clipboard: bottom row at the very bottom, panel above.
+        val panel = mode == KbMode.EMOJI || mode == KbMode.CLIPBOARD
+        curRowH = if (panel) rowH
+            else (height - barH - gapV * 2) / rows.size
+        var y = if (panel) height - rowH - gapV else barH + gapV
         for (row in rows) {
             var totalWeight = 0f
             for (k in row) totalWeight += k.weight
@@ -353,10 +447,10 @@ class KeyboardView(context: Context) : View(context) {
             var x = gapH + (width - gapH * 2 - unit * totalWeight) / 2f
             for (key in row) {
                 val w = unit * key.weight
-                placed.add(Placed(key, RectF(x + gapH / 2, y + gapV / 2, x + w - gapH / 2, y + rowH - gapV / 2)))
+                placed.add(Placed(key, RectF(x + gapH / 2, y + gapV / 2, x + w - gapH / 2, y + curRowH - gapV / 2)))
                 x += w
             }
-            y += rowH
+            y += curRowH
         }
     }
 
@@ -379,8 +473,13 @@ class KeyboardView(context: Context) : View(context) {
         if (mode == KbMode.EMOJI) {
             drawEmojiTabs(canvas)
             drawEmojiGrid(canvas)
-        } else if (settings.suggestionBarOn) {
-            drawSuggestionBar(canvas)
+        } else if (mode == KbMode.CLIPBOARD) {
+            drawClipboardHeader(canvas)
+            drawClipboardList(canvas)
+        } else {
+            // Gboard-style: toolbar while idle, suggestions while typing.
+            if (toolbarVisible()) drawToolbar(canvas)
+            else if (settings.suggestionBarOn) drawSuggestionBar(canvas)
         }
         if (placed.isEmpty()) layoutKeys()
         for (p in placed) drawKey(canvas, p)
@@ -489,9 +588,14 @@ class KeyboardView(context: Context) : View(context) {
             }
             return
         }
-        val label = when (action) {
-            "LANG" -> if (banglaMode) "BN" else "EN"
-            "SPACE" -> if (banglaMode) "অভ্র" else "English"
+        val label = when {
+            action == "LANG" -> if (banglaMode) "BN" else "EN"
+            action == "SPACE" -> if (banglaMode) "অভ্র" else "English"
+            // BN mode: number row / digit keys show Bangla digits and
+            // the punctuation key shows dari — show == insert.
+            banglaMode && action.length == 1 && action[0].isDigit() ->
+                BN_DIGITS[action[0] - '0'].toString()
+            banglaMode && action == "." -> "।"
             else -> if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0)
                 p.key.upperLabel else p.key.label
         }
@@ -500,6 +604,12 @@ class KeyboardView(context: Context) : View(context) {
         if (action == "SPACE") tp.color = theme.muted
         val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
         canvas.drawText(label, p.rect.centerX(), ty, tp)
+        if (action == "SPACE" && spaceSwiped) {
+            // subtle hint while swipe-moving the cursor
+            tp.color = accentColor
+            canvas.drawText("‹", p.rect.left + 18f * density, ty, tp)
+            canvas.drawText("›", p.rect.right - 18f * density, ty, tp)
+        }
         tp.color = oldColor
     }
 
@@ -548,6 +658,129 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
+    // ---- toolbar (idle state of the suggestion-bar area) ----
+    private class ToolbarItem(val id: String, val icon: KbIcon, val en: String, val bn: String)
+
+    private fun toolbarItems(): List<ToolbarItem> {
+        val items = ArrayList<ToolbarItem>(6)
+        if (settings.clipboardOn)
+            items.add(ToolbarItem("CLIP", KbIcon.CLIPBOARD, "Clipboard", "ক্লিপবোর্ড"))
+        items.add(ToolbarItem("SETTINGS", KbIcon.SETTINGS, "Settings", "সেটিংস"))
+        items.add(ToolbarItem("THEME", KbIcon.THEME, "Theme", "থিম"))
+        items.add(ToolbarItem("EMOJI", KbIcon.EMOJI, "Emoji", "ইমোজি"))
+        items.add(ToolbarItem("MIC", KbIcon.MIC, "Voice", "ভয়েস"))
+        items.add(ToolbarItem("NUMROW", KbIcon.HASH, "Numbers", "সংখ্যা"))
+        return items
+    }
+
+    private fun toolbarVisible(): Boolean =
+        settings.toolbarOn && suggestions.isEmpty() && composingPreview.isEmpty() &&
+            (mode == KbMode.ALPHA || mode == KbMode.SYMBOLS)
+
+    private fun drawToolbar(canvas: Canvas) {
+        val items = toolbarItems()
+        val slotW = width / items.size.toFloat()
+        for ((i, item) in items.withIndex()) {
+            val cx = slotW * i + slotW / 2
+            if (i == toolbarPressed) {
+                canvas.drawRoundRect(
+                    RectF(slotW * i + 4f * density, 4f * density,
+                        slotW * (i + 1) - 4f * density, barH - 4f * density),
+                    corner, corner, keyPaint)
+            }
+            val active = item.id == "NUMROW" && settings.numberRowOn
+            Icons.draw(canvas, item.icon, cx, barH * 0.36f, 20f * density,
+                if (active) accentColor else theme.text)
+            barTextPaint.textSize = 9.5f * density
+            barTextPaint.color = if (active) accentColor else theme.muted
+            barTextPaint.isFakeBoldText = false
+            val label = if (banglaMode) item.bn else item.en
+            if (barTextPaint.measureText(label) > slotW - 6f * density)
+                barTextPaint.textSize = 8.5f * density
+            canvas.drawText(label, cx, barH - 5f * density, barTextPaint)
+        }
+    }
+
+    private fun onToolbarTap(id: String) {
+        when (id) {
+            "CLIP" -> setMode(KbMode.CLIPBOARD)
+            "EMOJI" -> setMode(KbMode.EMOJI)
+            "SETTINGS" -> listener?.onOpenSettings()
+            "THEME" -> listener?.onCycleTheme()
+            "MIC" -> listener?.onVoiceInput()
+            "NUMROW" -> listener?.onToggleNumberRow()
+        }
+    }
+
+    // ---- clipboard panel ----
+    private fun clipRowH() = 54f * density
+    private fun clipListTop() = barH
+    private fun clipListBottom() = height - rowH - gapV * 2
+    private fun maxClipScroll(): Float {
+        val content = clipboardItems.size * clipRowH() + 8f * density
+        return maxOf(0f, content - (clipListBottom() - clipListTop()))
+    }
+
+    private fun drawClipboardHeader(canvas: Canvas) {
+        barTextPaint.textSize = 15f * density
+        barTextPaint.color = theme.text
+        barTextPaint.isFakeBoldText = true
+        barTextPaint.textAlign = Paint.Align.LEFT
+        val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
+        canvas.drawText(if (banglaMode) "ক্লিপবোর্ড" else "Clipboard",
+            16f * density, ty, barTextPaint)
+        barTextPaint.isFakeBoldText = false
+        // clear-all (trash + label) and close (X) on the right
+        if (clipboardItems.isNotEmpty()) {
+            val clearLabel = if (banglaMode) "সব মুছো" else "Clear all"
+            barTextPaint.textSize = 13f * density
+            barTextPaint.color = theme.muted
+            barTextPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(clearLabel, width - 52f * density, ty, barTextPaint)
+            Icons.draw(canvas, KbIcon.TRASH,
+                width - 52f * density - barTextPaint.measureText(clearLabel) - 14f * density,
+                barH / 2, 19f * density, theme.muted)
+        }
+        Icons.draw(canvas, KbIcon.CLOSE, width - 24f * density, barH / 2,
+            20f * density, theme.text)
+        barTextPaint.textAlign = Paint.Align.CENTER
+    }
+
+    private fun drawClipboardList(canvas: Canvas) {
+        val top = clipListTop(); val bottom = clipListBottom()
+        if (clipboardItems.isEmpty()) {
+            barTextPaint.textSize = 15f * density
+            barTextPaint.color = theme.muted
+            canvas.drawText(
+                if (banglaMode) "কপি করা লেখা এখানে থাকবে"
+                else "Copied text will appear here",
+                width / 2f, (top + bottom) / 2, barTextPaint)
+            return
+        }
+        val rh = clipRowH()
+        canvas.save()
+        canvas.clipRect(0f, top, width.toFloat(), bottom)
+        for ((i, item) in clipboardItems.withIndex()) {
+            val y = top + 4f * density + i * rh - clipScrollY
+            if (y + rh < top || y > bottom) continue
+            val rect = RectF(10f * density, y + 3f * density,
+                width - 10f * density, y + rh - 3f * density)
+            canvas.drawRoundRect(rect, corner, corner,
+                if (i == clipPressedIndex) keyPressPaint else keyPaint)
+            barTextPaint.textSize = 15f * density
+            barTextPaint.color = theme.text
+            barTextPaint.textAlign = Paint.Align.LEFT
+            val maxW = rect.width() - 28f * density
+            val flat = item.replace('\n', ' ')
+            val count = barTextPaint.breakText(flat, true, maxW, null)
+            val shown = if (count < flat.length) flat.substring(0, count) + "…" else flat
+            val ty = rect.centerY() - (barTextPaint.descent() + barTextPaint.ascent()) / 2
+            canvas.drawText(shown, rect.left + 14f * density, ty, barTextPaint)
+            barTextPaint.textAlign = Paint.Align.CENTER
+        }
+        canvas.restore()
+    }
+
     // ---- emoji panel ----
     private fun currentEmojis(): List<String> =
         if (emojiCategory == 0) recentEmojis else EmojiData.emojis(emojiCategory - 1)
@@ -581,7 +814,10 @@ class KeyboardView(context: Context) : View(context) {
         if (list.isEmpty()) {
             barTextPaint.color = theme.muted
             barTextPaint.textSize = 15f * density
-            canvas.drawText("No recent emojis yet", width / 2f, (top + bottom) / 2, barTextPaint)
+            canvas.drawText(
+                if (banglaMode) "এখনো কোনো সাম্প্রতিক ইমোজি নেই"
+                else "No recent emojis yet",
+                width / 2f, (top + bottom) / 2, barTextPaint)
             return
         }
         val firstRow = (emojiScrollY / cellH).toInt()
@@ -621,18 +857,8 @@ class KeyboardView(context: Context) : View(context) {
             scrollThumbRect.set(width - 6f * density, thumbY, width - 2f * density, thumbY + thumbH)
             canvas.drawRoundRect(scrollThumbRect, 2f * density, 2f * density, keyPressPaint)
         }
-        // category name + count pill
-        if (emojiCategory > 0) {
-            val label = EmojiData.categoryNames[emojiCategory - 1] +
-                " · " + EmojiData.count(emojiCategory - 1)
-            barTextPaint.textSize = 12f * density
-            barTextPaint.color = theme.muted
-            val tw = barTextPaint.measureText(label)
-            pillRect.set(8f * density, bottom - 26f * density, 8f * density + tw + 16f * density, bottom - 6f * density)
-            canvas.drawRoundRect(pillRect, 10f * density, 10f * density, specialPaint)
-            canvas.drawText(label, pillRect.centerX(),
-                pillRect.centerY() - (barTextPaint.descent() + barTextPaint.ascent()) / 2, barTextPaint)
-        }
+        // No category name/count pill (removed per user request);
+        // the tab icons alone identify each category.
     }
 
     private fun maxEmojiScroll(): Float {
@@ -719,6 +945,10 @@ class KeyboardView(context: Context) : View(context) {
                 if (mode == KbMode.ALPHA && key.isLetter && shiftState > 0) {
                     text = key.upperLabel
                     if (shiftState == 1) { shiftState = 0; invalidate() }
+                } else if (banglaMode && text.length == 1 && text[0].isDigit()) {
+                    text = BN_DIGITS[text[0] - '0'].toString() // show == insert
+                } else if (banglaMode && text == ".") {
+                    text = "।" // dari; long-press gives "." (see alternates)
                 }
                 l.onText(text)
             }
@@ -731,6 +961,9 @@ class KeyboardView(context: Context) : View(context) {
         }
         var text = p.key.action
         if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0) text = p.key.upperLabel
+        else if (banglaMode && text.length == 1 && text[0].isDigit())
+            text = BN_DIGITS[text[0] - '0'].toString()
+        else if (banglaMode && text == ".") text = "।"
         previewText = listener?.previewText(text) ?: text
         previewPointerId = pointerId
         previewAnimStart = nowMs(); kickAnimation()
@@ -759,19 +992,57 @@ class KeyboardView(context: Context) : View(context) {
         longPressRunnable = null
         if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) dismissPopups()
         if (y < barH) {
-            if (mode == KbMode.EMOJI) {
-                val tabs = TAB_ICONS.size
-                val idx = (x / (width / tabs.toFloat())).toInt().coerceIn(0, tabs - 1)
-                if (idx != emojiCategory) {
-                    emojiCategory = idx
-                    emojiScrollY = 0f
-                    invalidate()
+            when {
+                mode == KbMode.EMOJI -> {
+                    val tabs = TAB_ICONS.size
+                    val idx = (x / (width / tabs.toFloat())).toInt().coerceIn(0, tabs - 1)
+                    if (idx != emojiCategory) {
+                        emojiCategory = idx
+                        emojiScrollY = 0f
+                        invalidate()
+                    }
                 }
-            } else if (suggestions.isNotEmpty() && composingPreview.isEmpty()) {
-                val slot = (x / (width / 3f)).toInt().coerceIn(0, 2)
-                val idx = intArrayOf(1, 0, 2)[slot]
-                if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
+                mode == KbMode.CLIPBOARD -> {
+                    when {
+                        x > width - 48f * density -> setMode(KbMode.ALPHA) // X
+                        clipboardItems.isNotEmpty() && x > width - 170f * density ->
+                            listener?.onClipboardClear()
+                    }
+                }
+                toolbarVisible() -> {
+                    val items = toolbarItems()
+                    val idx = (x / (width / items.size.toFloat())).toInt()
+                        .coerceIn(0, items.size - 1)
+                    toolbarPressed = idx
+                    invalidate(0, 0, width, barH.toInt())
+                    onToolbarTap(items[idx].id)
+                }
+                suggestions.isNotEmpty() && composingPreview.isEmpty() -> {
+                    val slot = (x / (width / 3f)).toInt().coerceIn(0, 2)
+                    val idx = intArrayOf(1, 0, 2)[slot]
+                    if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
+                }
             }
+            return
+        }
+        if (mode == KbMode.CLIPBOARD && y < clipListBottom()) {
+            clipTouchActive = true
+            clipPointerId = pointerId
+            clipTouchStartY = y
+            clipScrollStart = clipScrollY
+            clipMoved = 0f
+            clipLongPressed = false
+            val idx = ((y - clipListTop() - 4f * density + clipScrollY) / clipRowH()).toInt()
+            clipPressedIndex = if (idx in clipboardItems.indices) idx else -1
+            if (clipPressedIndex >= 0) {
+                val item = clipboardItems[clipPressedIndex]
+                clipLongPress = Runnable {
+                    clipLongPressed = true
+                    listener?.onClipboardDelete(item) // service pushes new list
+                }
+                handler.postDelayed(clipLongPress!!, 450)
+            }
+            invalidate()
             return
         }
         if (mode == KbMode.EMOJI && y < emojiGridBottom()) {
@@ -823,7 +1094,14 @@ class KeyboardView(context: Context) : View(context) {
         pressStart[p] = nowMs(); releaseStart.remove(p); kickAnimation()
         invalidateRect(p.rect)
         showPreview(pointerId, p, x)
+        if (p.key.action == "SPACE") {
+            spacePointerId = pointerId
+            spaceStartX = x
+            spaceStepsSent = 0
+            spaceSwiped = false
+        }
         // fire immediately on touch-down: zero perceived typing lag
+        // (a space swipe later takes the space back — see handleMove)
         fireKey(p.key)
         if (p.key.action == "DEL") {
             val startTime = System.currentTimeMillis()
@@ -846,18 +1124,23 @@ class KeyboardView(context: Context) : View(context) {
             altPointerId = pointerId
             longPressRunnable = Runnable {
                 if (pointerKeys[pointerId] != p) return@Runnable
-                val alts = p.key.alternates
+                // BN punctuation key inserts dari; "." is its first alternate
+                val alts = if (banglaMode && p.key.action == ".")
+                    listOf(".", ",", "?", "!", ";", ":", "'", "\"", "-", "…")
+                else p.key.alternates
                 val pw = minOf(width / alts.size.toFloat(), 52f * density)
                 var startX = (p.rect.centerX() - pw * alts.size / 2)
                     .coerceIn(gapH, width - pw * alts.size - gapH)
-                val top = (p.rect.top - rowH - gapV).coerceAtLeast(barH)
+                // top row (number row): popup below the key, else above
+                val top = if (p.rect.top - curRowH - gapV < barH) p.rect.bottom + gapV
+                    else p.rect.top - curRowH - gapV
                 popupAnimStart = nowMs(); kickAnimation()
                 altPopup = alts.map { a ->
-                    val r = RectF(startX, top, startX + pw - gapH, top + rowH)
+                    val r = RectF(startX, top, startX + pw - gapH, top + curRowH)
                     startX += pw
                     Placed(Key(a, a), r)
                 }
-                altSelected = alts.size / 2
+                altSelected = if (banglaMode && p.key.action == ".") 0 else alts.size / 2
                 invalidate()
             }
             handler.postDelayed(longPressRunnable!!, 350)
@@ -866,6 +1149,32 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun handleUp(pointerId: Int, x: Float, y: Float, cancelled: Boolean) {
         hidePreview(pointerId)
+        if (toolbarPressed >= 0) {
+            toolbarPressed = -1
+            invalidate(0, 0, width, barH.toInt())
+        }
+        if (pointerId == spacePointerId) {
+            spacePointerId = -1
+            if (spaceSwiped) {
+                // swiped back to centre: restore the taken-back space
+                if (!cancelled && spaceStepsSent == 0) listener?.onText(" ")
+                spaceSwiped = false; invalidate()
+            }
+        }
+        if (mode == KbMode.CLIPBOARD && clipTouchActive && pointerId == clipPointerId) {
+            clipLongPress?.let { handler.removeCallbacks(it) }
+            clipLongPress = null
+            if (!cancelled && !clipLongPressed && clipMoved < 10f * density &&
+                clipPressedIndex in clipboardItems.indices) {
+                val item = clipboardItems[clipPressedIndex]
+                setMode(KbMode.ALPHA)
+                listener?.onClipboardPaste(item)
+            }
+            clipPressedIndex = -1
+            clipTouchActive = false; clipPointerId = -1
+            invalidate()
+            return
+        }
         if (pointerId == altPointerId) {
             longPressRunnable?.let { handler.removeCallbacks(it) }
             if (!cancelled && altPopup.isNotEmpty() && altSelected >= 0) {
@@ -938,6 +1247,43 @@ class KeyboardView(context: Context) : View(context) {
                 handleDown(event.getPointerId(i), event.getX(i), event.getY(i))
             }
             MotionEvent.ACTION_MOVE -> {
+                if (mode == KbMode.CLIPBOARD && clipTouchActive) {
+                    val i = event.findPointerIndex(clipPointerId)
+                    if (i >= 0) {
+                        val y = event.getY(i)
+                        clipMoved = kotlin.math.abs(y - clipTouchStartY)
+                        if (clipMoved > 8f * density) {
+                            clipLongPress?.let { handler.removeCallbacks(it) }
+                            clipLongPress = null
+                            clipPressedIndex = -1
+                            clipScrollY = (clipScrollStart + (clipTouchStartY - y))
+                                .coerceIn(0f, maxClipScroll())
+                            invalidate()
+                        }
+                    }
+                }
+                if (spacePointerId >= 0) {
+                    val i = event.findPointerIndex(spacePointerId)
+                    if (i >= 0) {
+                        val dx = event.getX(i) - spaceStartX
+                        val threshold = 26f * density
+                        val stepPx = 15f * density
+                        val steps = if (kotlin.math.abs(dx) <= threshold) 0
+                            else {
+                                val n = ((kotlin.math.abs(dx) - threshold) / stepPx).toInt() + 1
+                                if (dx > 0) n else -n
+                            }
+                        if (steps != spaceStepsSent) {
+                            val delta = steps - spaceStepsSent
+                            val first = !spaceSwiped
+                            spaceSwiped = true
+                            spaceStepsSent = steps
+                            // first step takes back the touch-down space
+                            listener?.onCursorMove(delta, first)
+                            invalidate()
+                        }
+                    }
+                }
                 if (previewText != null) {
                     val pi = event.findPointerIndex(previewPointerId)
                     val pp = pointerKeys[previewPointerId]
@@ -965,6 +1311,9 @@ class KeyboardView(context: Context) : View(context) {
                 pointerKeys.clear(); pressedKeys.clear(); emojiPressedIndex = -1
                 emojiTouchActive = false; emojiPointerId = -1; tonePopup = emptyList(); toneSelected = -1
                 toneLongPress?.let { handler.removeCallbacks(it) }; toneLongPress = null
+                clipLongPress?.let { handler.removeCallbacks(it) }; clipLongPress = null
+                clipTouchActive = false; clipPointerId = -1; clipPressedIndex = -1
+                spacePointerId = -1; spaceSwiped = false; toolbarPressed = -1
                 stopFling()
                 invalidate()
             }
@@ -977,6 +1326,7 @@ class KeyboardView(context: Context) : View(context) {
         longPressRunnable?.let { handler.removeCallbacks(it) }
         repeatRunnable?.let { handler.removeCallbacks(it) }
         toneLongPress?.let { handler.removeCallbacks(it) }
+        clipLongPress?.let { handler.removeCallbacks(it) }
         stopFling()
         super.onDetachedFromWindow()
     }
