@@ -531,6 +531,10 @@ class KeyboardView(context: Context) : View(context) {
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
             // slot -> suggestion index: left=1, center=0 (typed), right=2
             val slotIndex = intArrayOf(1, 0, 2)
+            // Both dividers are always drawn symmetrically around the centered
+            // current word, even when there are no side suggestions.
+            canvas.drawLine(slotW, barH * 0.25f, slotW, barH * 0.75f, dividerPaint)
+            canvas.drawLine(slotW * 2, barH * 0.25f, slotW * 2, barH * 0.75f, dividerPaint)
             for (slot in 0 until 3) {
                 val i = slotIndex[slot]
                 if (i >= suggestions.size) continue
@@ -539,7 +543,6 @@ class KeyboardView(context: Context) : View(context) {
                 barTextPaint.alpha = barAlpha
                 canvas.drawText(suggestions[i], slotW * slot + slotW / 2, ty, barTextPaint)
                 barTextPaint.alpha = 255
-                if (slot > 0) canvas.drawLine(slotW * slot, barH * 0.25f, slotW * slot, barH * 0.75f, dividerPaint)
             }
             barTextPaint.isFakeBoldText = false
         }
