@@ -1,0 +1,11 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.keystore
+rust-core/target/
+rust-core/.cargo/
+app/src/main/jniLibs/
+*.apk
+.idea/
+.env.local
