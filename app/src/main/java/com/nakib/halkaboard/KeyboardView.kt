@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
+import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -60,11 +61,15 @@ class KeyboardView(context: Context) : View(context) {
     private var composingPreview: String = ""
 
     private val density = resources.displayMetrics.density
-    private val barH = 38f * density
-    private val rowH = 56f * density
-    private val gapH = 3f * density   // horizontal half-gap unit
-    private val gapV = 3.5f * density // vertical half-gap unit
-    private val corner = 9f * density
+    // geometry driven by user settings (see applySettings)
+    private var barH = 38f * density
+    private var rowH = 56f * density
+    private var gapH = 3f * density   // horizontal half-gap unit
+    private var gapV = 3.5f * density // vertical half-gap unit
+    private var corner = 9f * density
+    private var settings = KbSettings()
+    private var theme = KbTheme.load(0)
+    private var accentColor = theme.accent
 
     // ---- precomputed paints / colors (never allocate in onDraw) ----
     private val bgPaint = Paint().apply { color = 0xFF101114.toInt() }
@@ -128,6 +133,51 @@ class KeyboardView(context: Context) : View(context) {
         (prefs.getString("recent_emoji", "") ?: "").split(' ').filter { it.isNotEmpty() }.toMutableList()
 
     private val handler = Handler(Looper.getMainLooper())
+
+    // ---- subtle animations (single loop, only while animating) ----
+    // Typing stays instant: keys still fire on touch-down; animation is
+    // purely visual, 80-180ms, no allocations per frame.
+    private var modeAnimStart = 0L
+    private var previewAnimStart = 0L
+    private var popupAnimStart = 0L
+    private var barAnimStart = 0L
+    private var shiftAnimStart = 0L
+    private val pressStart = HashMap<Placed, Long>()
+    private val releaseStart = HashMap<Placed, Long>()
+    private var animLoopRunning = false
+    private val animFrame = Choreographer.FrameCallback {
+        animLoopRunning = false
+        invalidate()
+        if (animationsActive()) startAnimLoop()
+    }
+
+    private fun nowMs() = android.os.SystemClock.uptimeMillis()
+
+    /** 0..1 eased progress of an animation started at [start] (ms). */
+    private fun animProgress(start: Long, durationMs: Long): Float {
+        if (!settings.animationsOn || start == 0L) return 1f
+        val t = (nowMs() - start).toFloat() / durationMs
+        if (t >= 1f) return 1f
+        val u = 1f - t
+        return 1f - u * u * u // ease-out cubic
+    }
+
+    private fun animationsActive(): Boolean {
+        val n = nowMs()
+        return n - modeAnimStart < 180 || n - previewAnimStart < 120 ||
+            n - popupAnimStart < 140 || n - barAnimStart < 140 ||
+            n - shiftAnimStart < 160 ||
+            pressStart.values.any { n - it < 120 } ||
+            releaseStart.values.any { n - it < 160 }
+    }
+
+    private fun startAnimLoop() {
+        if (animLoopRunning) return
+        animLoopRunning = true
+        Choreographer.getInstance().postFrameCallback(animFrame)
+    }
+
+    private fun kickAnimation() { if (settings.animationsOn) startAnimLoop() }
     private var longPressRunnable: Runnable? = null
     private var repeatRunnable: Runnable? = null
     private var lastShiftTap = 0L
@@ -136,12 +186,14 @@ class KeyboardView(context: Context) : View(context) {
     fun setSuggestions(list: List<String>) {
         if (list == suggestions) return
         suggestions = list
+        barAnimStart = nowMs(); kickAnimation()
         invalidate(0, 0, width, barH.toInt())
     }
 
     fun setComposingPreview(text: String) {
         if (text == composingPreview) return
         composingPreview = text
+        barAnimStart = nowMs(); kickAnimation()
         invalidate(0, 0, width, barH.toInt())
     }
 
@@ -167,6 +219,7 @@ class KeyboardView(context: Context) : View(context) {
         }
         layoutKeys()
         requestLayout()
+        modeAnimStart = nowMs(); kickAnimation()
         invalidate()
     }
 
@@ -174,6 +227,37 @@ class KeyboardView(context: Context) : View(context) {
         dismissPopups()
         banglaMode = b
         layoutKeys() // labels (EN/BN toggle, অভ্র/English space) depend on mode
+        modeAnimStart = nowMs(); kickAnimation()
+        invalidate()
+    }
+
+    /** Apply user settings + theme live (called on every keyboard open). */
+    fun applySettings(s: KbSettings) {
+        settings = s
+        theme = KbTheme.load(s.themeIndex)
+        accentColor = if (s.accentOverride != 0) s.accentOverride else theme.accent
+        barH = if (s.suggestionBarOn || mode == KbMode.EMOJI) 38f * density else 0f
+        rowH = 56f * density * s.heightPct / 100f
+        gapH = 3f * density * s.gapPct / 100f
+        gapV = 3.5f * density * s.gapPct / 100f
+        corner = s.cornerDp * density
+        bgPaint.color = withAlpha(theme.bg, s.bgAlphaPct)
+        keyPaint.color = withAlpha(theme.key, s.keyAlphaPct)
+        keyPressPaint.color = withAlpha(theme.press, s.keyAlphaPct)
+        specialPaint.color = withAlpha(theme.special, s.keyAlphaPct)
+        accentPaint.color = accentColor
+        popupPaint.color = withAlpha(theme.popup, maxOf(s.keyAlphaPct, 85))
+        popupSelPaint.color = withAlpha(theme.press, maxOf(s.keyAlphaPct, 85))
+        previewPaint.color = popupPaint.color
+        dividerPaint.color = theme.key
+        textPaint.color = theme.text
+        textPaint.textSize = 20f * density * s.textPct / 100f
+        smallTextPaint.color = theme.text
+        smallTextPaint.textSize = 14f * density * s.textPct / 100f
+        barTextPaint.color = theme.text
+        previewTextPaint.color = theme.text
+        layoutKeys()
+        requestLayout()
         invalidate()
     }
 
@@ -284,29 +368,54 @@ class KeyboardView(context: Context) : View(context) {
     // ---- drawing ----
     override fun onDraw(canvas: Canvas) {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+        // mode switch: content slides up a touch and fades in (180ms)
+        val modeP = animProgress(modeAnimStart, 180)
+        val saved = canvas.save()
+        if (modeP < 1f) {
+            canvas.translate(0f, (1f - modeP) * 14f * density)
+            canvas.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(),
+                (90 + 165 * modeP).toInt())
+        }
         if (mode == KbMode.EMOJI) {
             drawEmojiTabs(canvas)
             drawEmojiGrid(canvas)
-        } else {
+        } else if (settings.suggestionBarOn) {
             drawSuggestionBar(canvas)
         }
         if (placed.isEmpty()) layoutKeys()
         for (p in placed) drawKey(canvas, p)
-        for ((idx, p) in altPopup.withIndex()) {
-            canvas.drawRoundRect(p.rect, corner, corner,
-                if (idx == altSelected) popupSelPaint else popupPaint)
-            textPaint.color = Color.WHITE
-            val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
-            canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
+        if (altPopup.isNotEmpty()) {
+            val popP = animProgress(popupAnimStart, 140)
+            val sc = canvas.save()
+            val cx = altPopup.first().rect.centerX()
+            val cy = altPopup.first().rect.bottom
+            canvas.scale(0.85f + 0.15f * popP, 0.85f + 0.15f * popP, cx, cy)
+            for ((idx, p) in altPopup.withIndex()) {
+                canvas.drawRoundRect(p.rect, corner, corner,
+                    if (idx == altSelected) popupSelPaint else popupPaint)
+                textPaint.color = theme.text
+                val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
+                canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
+            }
+            canvas.restoreToCount(sc)
         }
-        textPaint.color = Color.WHITE
+        textPaint.color = theme.text
         if (previewText != null && altPopup.isEmpty()) {
+            val pp = animProgress(previewAnimStart, 120)
+            val scale = 0.82f + 0.18f * pp
+            val cx = previewRect.centerX(); val cy = previewRect.centerY()
+            val sc = canvas.save()
+            canvas.scale(scale, scale, cx, cy)
+            previewPaint.alpha = (120 + 135 * pp).toInt()
+            previewTextPaint.alpha = (120 + 135 * pp).toInt()
             canvas.drawRoundRect(previewRect, corner * 1.4f, corner * 1.4f, previewPaint)
-            val ty = previewRect.centerY() -
-                (previewTextPaint.descent() + previewTextPaint.ascent()) / 2
-            canvas.drawText(previewText!!, previewRect.centerX(), ty, previewTextPaint)
+            val ty = cy - (previewTextPaint.descent() + previewTextPaint.ascent()) / 2
+            canvas.drawText(previewText!!, cx, ty, previewTextPaint)
+            previewPaint.alpha = 255; previewTextPaint.alpha = 255
+            canvas.restoreToCount(sc)
         }
         if (tonePopup.isNotEmpty()) drawTonePopup(canvas)
+        canvas.restoreToCount(saved)
     }
 
     private fun drawTonePopup(canvas: Canvas) {
@@ -331,7 +440,34 @@ class KeyboardView(context: Context) : View(context) {
             action.length > 1 -> specialPaint
             else -> keyPaint
         }
-        canvas.drawRoundRect(p.rect, corner, corner, paint)
+        // press: key scales down a hair; release: highlight fades out
+        val pressP = pressStart[p]?.let { animProgress(it, 120) } ?: 1f
+        val inset = if (pressedKeys.contains(p)) (1f - pressP) * 1.5f * density + 1f * density else 0f
+        val r = p.rect
+        if (inset > 0f) {
+            canvas.drawRoundRect(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset,
+                corner, corner, paint)
+        } else {
+            canvas.drawRoundRect(r, corner, corner, paint)
+            val rel = releaseStart[p]
+            if (rel != null) {
+                val rp = animProgress(rel, 160)
+                if (rp < 1f) {
+                    keyPressPaint.alpha = ((1f - rp) * 255).toInt()
+                    canvas.drawRoundRect(r, corner, corner, keyPressPaint)
+                    keyPressPaint.alpha = 255
+                }
+            }
+        }
+        // shift state transition: accent wash fades in/out
+        if (action == "SHIFT") {
+            val sp = animProgress(shiftAnimStart, 160)
+            if (sp < 1f && shiftState == 0) {
+                accentPaint.alpha = ((1f - sp) * 200).toInt()
+                canvas.drawRoundRect(r, corner, corner, accentPaint)
+                accentPaint.alpha = 255
+            }
+        }
         // functional keys get crisp vector icons, never emoji glyphs
         val icon: KbIcon? = when (action) {
             "EMOJI" -> KbIcon.EMOJI
@@ -345,7 +481,7 @@ class KeyboardView(context: Context) : View(context) {
             Icons.draw(
                 canvas, icon, p.rect.centerX(), p.rect.centerY(),
                 26f * density,
-                if (dark) 0xFF101114.toInt() else 0xFFE8EBF0.toInt(),
+                if (dark) 0xFF101114.toInt() else theme.text,
                 filled = action == "SHIFT" && shiftState > 0
             )
             if (action == "SHIFT" && shiftState == 2) {
@@ -361,7 +497,7 @@ class KeyboardView(context: Context) : View(context) {
         }
         val tp = if (label.length > 2 && action != "SPACE") smallTextPaint else textPaint
         val oldColor = tp.color
-        if (action == "SPACE") tp.color = 0xFF9AA3B2.toInt()
+        if (action == "SPACE") tp.color = theme.muted
         val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
         canvas.drawText(label, p.rect.centerX(), ty, tp)
         tp.color = oldColor
@@ -378,12 +514,15 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun drawSuggestionBar(canvas: Canvas) {
+        val barAlpha = (90 + 165 * animProgress(barAnimStart, 140)).toInt()
         if (composingPreview.isNotEmpty()) {
             barTextPaint.textSize = 19f * density
-            barTextPaint.color = 0xFFF5A623.toInt()
+            barTextPaint.color = accentColor
             barTextPaint.isFakeBoldText = true
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
+            barTextPaint.alpha = barAlpha
             canvas.drawText(composingPreview, width / 2f, ty, barTextPaint)
+            barTextPaint.alpha = 255
             barTextPaint.isFakeBoldText = false
         } else if (suggestions.isNotEmpty()) {
             // Current typed word in the MIDDLE, suggestions on both sides.
@@ -395,9 +534,11 @@ class KeyboardView(context: Context) : View(context) {
             for (slot in 0 until 3) {
                 val i = slotIndex[slot]
                 if (i >= suggestions.size) continue
-                barTextPaint.color = if (i == 0) 0xFFE8EBF0.toInt() else 0xFF9AA3B2.toInt()
+                barTextPaint.color = if (i == 0) theme.text else theme.muted
                 barTextPaint.isFakeBoldText = i == 0
+                barTextPaint.alpha = barAlpha
                 canvas.drawText(suggestions[i], slotW * slot + slotW / 2, ty, barTextPaint)
+                barTextPaint.alpha = 255
                 if (slot > 0) canvas.drawLine(slotW * slot, barH * 0.25f, slotW * slot, barH * 0.75f, dividerPaint)
             }
             barTextPaint.isFakeBoldText = false
@@ -420,7 +561,7 @@ class KeyboardView(context: Context) : View(context) {
             }
             Icons.draw(
                 canvas, TAB_ICONS[i], cx, barH / 2, 24f * density,
-                if (i == emojiCategory) 0xFFF5A623.toInt() else 0xFF9AA3B2.toInt()
+                if (i == emojiCategory) accentColor else theme.muted
             )
         }
     }
@@ -435,7 +576,7 @@ class KeyboardView(context: Context) : View(context) {
         val top = emojiGridTop(); val bottom = emojiGridBottom()
         val cellW = emojiCellW(); val cellH = emojiCellH()
         if (list.isEmpty()) {
-            barTextPaint.color = 0xFF9AA3B2.toInt()
+            barTextPaint.color = theme.muted
             barTextPaint.textSize = 15f * density
             canvas.drawText("No recent emojis yet", width / 2f, (top + bottom) / 2, barTextPaint)
             return
@@ -482,7 +623,7 @@ class KeyboardView(context: Context) : View(context) {
             val label = EmojiData.categoryNames[emojiCategory - 1] +
                 " · " + EmojiData.count(emojiCategory - 1)
             barTextPaint.textSize = 12f * density
-            barTextPaint.color = 0xFF9AA3B2.toInt()
+            barTextPaint.color = theme.muted
             val tw = barTextPaint.measureText(label)
             pillRect.set(8f * density, bottom - 26f * density, 8f * density + tw + 16f * density, bottom - 6f * density)
             canvas.drawRoundRect(pillRect, 10f * density, 10f * density, specialPaint)
@@ -559,6 +700,7 @@ class KeyboardView(context: Context) : View(context) {
                     else -> 1
                 }
                 lastShiftTap = now
+                shiftAnimStart = nowMs(); kickAnimation()
                 invalidate() // letter case labels change everywhere
             }
             "DEL" -> l.onBackspace(false)
@@ -581,11 +723,14 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun showPreview(pointerId: Int, p: Placed, x: Float) {
-        if (p.key.action.length != 1) { previewText = null; previewPointerId = -1; return }
+        if (!settings.previewOn || p.key.action.length != 1) {
+            previewText = null; previewPointerId = -1; return
+        }
         var text = p.key.action
         if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0) text = p.key.upperLabel
         previewText = listener?.previewText(text) ?: text
         previewPointerId = pointerId
+        previewAnimStart = nowMs(); kickAnimation()
         movePreview(p, x)
     }
 
@@ -654,6 +799,7 @@ class KeyboardView(context: Context) : View(context) {
                         val startX = (cellCx - pw / 2).coerceIn(4f * density, width - pw - 4f * density)
                         val startY = (cellTop - rowsN * cell - 8f * density)
                             .coerceAtLeast(barH + 4f * density)
+                        popupAnimStart = nowMs(); kickAnimation()
                         tonePopup = all.mapIndexed { i, e ->
                             val cx0 = startX + (i % cols) * cell
                             val cy0 = startY + (i / cols) * cell
@@ -671,6 +817,7 @@ class KeyboardView(context: Context) : View(context) {
         val p = findKey(x, y) ?: return
         pointerKeys[pointerId] = p
         pressedKeys.add(p)
+        pressStart[p] = nowMs(); releaseStart.remove(p); kickAnimation()
         invalidateRect(p.rect)
         showPreview(pointerId, p, x)
         // fire immediately on touch-down: zero perceived typing lag
@@ -701,6 +848,7 @@ class KeyboardView(context: Context) : View(context) {
                 var startX = (p.rect.centerX() - pw * alts.size / 2)
                     .coerceIn(gapH, width - pw * alts.size - gapH)
                 val top = (p.rect.top - rowH - gapV).coerceAtLeast(barH)
+                popupAnimStart = nowMs(); kickAnimation()
                 altPopup = alts.map { a ->
                     val r = RectF(startX, top, startX + pw - gapH, top + rowH)
                     startX += pw
@@ -727,6 +875,7 @@ class KeyboardView(context: Context) : View(context) {
         if (p != null) {
             if (p.key.action == "DEL") repeatRunnable?.let { handler.removeCallbacks(it) }
             pressedKeys.remove(p)
+            pressStart.remove(p); releaseStart[p] = nowMs(); kickAnimation()
             invalidateRect(p.rect)
         }
         if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
