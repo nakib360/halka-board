@@ -93,12 +93,21 @@ class KeyboardView(context: Context) : View(context) {
     private var symbolPage2 = false
 
     // ---- emoji state ----
-    private var emojiCategory = 0 // 0 = Recent, 1..9 = EmojiData categories
+    private var emojiCategory = 1 // 0 = Recent, 1..9 = EmojiData categories; start on Smileys
     private var emojiScrollY = 0f
     private var emojiTouchStartY = 0f
     private var emojiLastY = 0f
     private var emojiMoved = 0f
     private var emojiPressedIndex = -1
+    private var emojiTouchActive = false
+    private var emojiVelocity = 0f // scroll px/sec for fling
+    private var emojiLastMoveTime = 0L
+    private var flingRunnable: Runnable? = null
+    private var tonePopup: List<Placed> = emptyList()
+    private var toneSelected: Int = -1
+    private var toneLongPress: Runnable? = null
+    private val pillRect = RectF()
+    private val scrollThumbRect = RectF()
     private val prefs = context.getSharedPreferences("halka", Context.MODE_PRIVATE)
     private var recentEmojis: MutableList<String> =
         (prefs.getString("recent_emoji", "") ?: "").split(' ').filter { it.isNotEmpty() }.toMutableList()
@@ -123,7 +132,11 @@ class KeyboardView(context: Context) : View(context) {
 
     fun setMode(m: KbMode) {
         mode = m
-        if (m == KbMode.EMOJI) { emojiScrollY = 0f }
+        if (m == KbMode.EMOJI) {
+            emojiScrollY = 0f
+            stopFling()
+            if (emojiCategory == 0 && recentEmojis.isEmpty()) emojiCategory = 1
+        }
         layoutKeys()
         requestLayout()
         invalidate()
@@ -258,6 +271,20 @@ class KeyboardView(context: Context) : View(context) {
             canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
         }
         textPaint.color = Color.WHITE
+        if (tonePopup.isNotEmpty()) drawTonePopup(canvas)
+    }
+
+    private fun drawTonePopup(canvas: Canvas) {
+        val first = tonePopup.first().rect
+        val last = tonePopup.last().rect
+        pillRect.set(first.left - 4f * density, first.top - 4f * density,
+            last.right + 4f * density, last.bottom + 4f * density)
+        canvas.drawRoundRect(pillRect, corner, corner, keyPressPaint)
+        val ty0 = -(emojiPaint.descent() + emojiPaint.ascent()) / 2
+        for ((idx, p) in tonePopup.withIndex()) {
+            if (idx == toneSelected) canvas.drawRoundRect(p.rect, corner, corner, accentPaint)
+            canvas.drawText(p.key.label, p.rect.centerX(), p.rect.centerY() + ty0, emojiPaint)
+        }
     }
 
     private fun drawKey(canvas: Canvas, p: Placed) {
@@ -392,9 +419,36 @@ class KeyboardView(context: Context) : View(context) {
                         corner, corner, keyPressPaint)
                 }
                 canvas.drawText(list[idx], cx, y + cellH / 2 + ty0, emojiPaint)
+                if (EmojiData.toneVariants.containsKey(list[idx])) {
+                    // small dot = long-press for skin tones
+                    canvas.drawCircle((col + 1) * cellW - 7f * density, y + cellH - 7f * density,
+                        2.2f * density, accentPaint)
+                }
             }
         }
         canvas.restore()
+        // scrollbar thumb (hint that more emojis are below)
+        val maxScroll = maxEmojiScroll()
+        if (maxScroll > 0f) {
+            val viewport = bottom - top
+            val content = viewport + maxScroll
+            val thumbH = maxOf(28f * density, viewport * viewport / content)
+            val thumbY = top + (viewport - thumbH) * (emojiScrollY / maxScroll)
+            scrollThumbRect.set(width - 5f * density, thumbY, width - 2f * density, thumbY + thumbH)
+            canvas.drawRoundRect(scrollThumbRect, 2f * density, 2f * density, keyPressPaint)
+        }
+        // category name + count pill
+        if (emojiCategory > 0) {
+            val label = EmojiData.categoryNames[emojiCategory - 1] +
+                " · " + EmojiData.count(emojiCategory - 1)
+            barTextPaint.textSize = 12f * density
+            barTextPaint.color = 0xFF9AA3B2.toInt()
+            val tw = barTextPaint.measureText(label)
+            pillRect.set(8f * density, bottom - 26f * density, 8f * density + tw + 16f * density, bottom - 6f * density)
+            canvas.drawRoundRect(pillRect, 10f * density, 10f * density, specialPaint)
+            canvas.drawText(label, pillRect.centerX(),
+                pillRect.centerY() - (barTextPaint.descent() + barTextPaint.ascent()) / 2, barTextPaint)
+        }
     }
 
     private fun maxEmojiScroll(): Float {
@@ -402,6 +456,29 @@ class KeyboardView(context: Context) : View(context) {
         val content = rows * emojiCellH()
         val viewport = emojiGridBottom() - emojiGridTop()
         return maxOf(0f, content - viewport)
+    }
+
+    private fun stopFling() {
+        flingRunnable?.let { handler.removeCallbacks(it) }
+        flingRunnable = null
+    }
+
+    private fun startFling() {
+        stopFling()
+        if (kotlin.math.abs(emojiVelocity) < 250f) return
+        flingRunnable = object : Runnable {
+            override fun run() {
+                emojiScrollY = (emojiScrollY + emojiVelocity * 0.016f)
+                    .coerceIn(0f, maxEmojiScroll())
+                emojiVelocity *= 0.92f
+                invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+                if (kotlin.math.abs(emojiVelocity) > 40f &&
+                    emojiScrollY > 0f && emojiScrollY < maxEmojiScroll()) {
+                    handler.postDelayed(this, 16)
+                } else flingRunnable = null
+            }
+        }
+        handler.post(flingRunnable!!)
     }
 
     private fun pickEmoji(emoji: String) {
@@ -480,11 +557,42 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         if (mode == KbMode.EMOJI && y < emojiGridBottom()) {
+            stopFling()
+            emojiTouchActive = true
             emojiTouchStartY = y; emojiLastY = y; emojiMoved = 0f
+            emojiVelocity = 0f; emojiLastMoveTime = System.currentTimeMillis()
             val col = (x / emojiCellW()).toInt().coerceIn(0, 7)
             val row = ((y - emojiGridTop() + emojiScrollY) / emojiCellH()).toInt()
             val idx = row * 8 + col
-            emojiPressedIndex = if (idx in currentEmojis().indices) idx else -1
+            val list = currentEmojis()
+            emojiPressedIndex = if (idx in list.indices) idx else -1
+            // long-press a people/hand emoji -> skin-tone picker
+            if (emojiPressedIndex >= 0) {
+                val base = list[emojiPressedIndex]
+                val variants = EmojiData.toneVariants[base]
+                if (variants != null) {
+                    val cellCx = col * emojiCellW() + emojiCellW() / 2
+                    val cellTop = emojiGridTop() + row * emojiCellH() - emojiScrollY
+                    toneLongPress = Runnable {
+                        val all = listOf(base) + variants
+                        val cols = minOf(6, all.size)
+                        val rowsN = (all.size + cols - 1) / cols
+                        val cell = emojiCellH()
+                        val pw = cols * cell
+                        val startX = (cellCx - pw / 2).coerceIn(4f * density, width - pw - 4f * density)
+                        val startY = (cellTop - rowsN * cell - 8f * density)
+                            .coerceAtLeast(barH + 4f * density)
+                        tonePopup = all.mapIndexed { i, e ->
+                            val cx0 = startX + (i % cols) * cell
+                            val cy0 = startY + (i / cols) * cell
+                            Placed(Key(e, e), RectF(cx0, cy0, cx0 + cell, cy0 + cell))
+                        }
+                        toneSelected = 0
+                        invalidate()
+                    }
+                    handler.postDelayed(toneLongPress!!, 350)
+                }
+            }
             invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
             return
         }
@@ -537,13 +645,21 @@ class KeyboardView(context: Context) : View(context) {
             pressedKeys.remove(p)
             invalidateRect(p.rect)
         }
-        if (mode == KbMode.EMOJI && emojiPressedIndex >= 0) {
-            if (!cancelled && emojiMoved < 12f * density) {
+        if (mode == KbMode.EMOJI && emojiTouchActive) {
+            toneLongPress?.let { handler.removeCallbacks(it) }
+            toneLongPress = null
+            if (!cancelled && tonePopup.isNotEmpty()) {
+                if (toneSelected in tonePopup.indices) pickEmoji(tonePopup[toneSelected].key.action)
+            } else if (!cancelled && emojiPressedIndex >= 0 && emojiMoved < 12f * density) {
                 val list = currentEmojis()
                 if (emojiPressedIndex in list.indices) pickEmoji(list[emojiPressedIndex])
+            } else if (!cancelled && emojiMoved >= 12f * density) {
+                startFling()
             }
+            tonePopup = emptyList(); toneSelected = -1
             emojiPressedIndex = -1
-            invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+            emojiTouchActive = false
+            invalidate()
         }
     }
 
@@ -561,14 +677,27 @@ class KeyboardView(context: Context) : View(context) {
                         val idx = altPopup.indexOfFirst { x >= it.rect.left - gapH && x <= it.rect.right + gapH }
                         if (idx >= 0 && idx != altSelected) { altSelected = idx; invalidate() }
                     }
-                } else if (mode == KbMode.EMOJI && emojiPressedIndex >= 0) {
+                } else if (mode == KbMode.EMOJI && emojiTouchActive) {
                     val y = event.y
-                    val dy = emojiLastY - y
-                    emojiMoved += kotlin.math.abs(y - emojiTouchStartY)
-                    emojiLastY = y
-                    if (emojiMoved > 8f * density) {
-                        emojiScrollY = (emojiScrollY + dy).coerceIn(0f, maxEmojiScroll())
-                        invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+                    if (tonePopup.isNotEmpty()) {
+                        val x = event.x
+                        val idx = tonePopup.indexOfFirst { it.rect.contains(x, y) }
+                        if (idx >= 0 && idx != toneSelected) { toneSelected = idx; invalidate() }
+                    } else {
+                        val dy = emojiLastY - y
+                        emojiMoved = kotlin.math.abs(y - emojiTouchStartY)
+                        val now = System.currentTimeMillis()
+                        val dt = (now - emojiLastMoveTime).coerceAtLeast(1)
+                        // scroll velocity px/sec, smoothed
+                        emojiVelocity = emojiVelocity * 0.7f + (dy * 1000f / dt) * 0.3f
+                        emojiLastMoveTime = now
+                        emojiLastY = y
+                        if (emojiMoved > 8f * density) {
+                            toneLongPress?.let { handler.removeCallbacks(it) }
+                            toneLongPress = null
+                            emojiScrollY = (emojiScrollY + dy).coerceIn(0f, maxEmojiScroll())
+                            invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+                        }
                     }
                 }
             }
@@ -581,6 +710,9 @@ class KeyboardView(context: Context) : View(context) {
                 repeatRunnable?.let { handler.removeCallbacks(it) }
                 altPopup = emptyList(); altSelected = -1; altPointerId = -1
                 pointerKeys.clear(); pressedKeys.clear(); emojiPressedIndex = -1
+                emojiTouchActive = false; tonePopup = emptyList(); toneSelected = -1
+                toneLongPress?.let { handler.removeCallbacks(it) }; toneLongPress = null
+                stopFling()
                 invalidate()
             }
         }
@@ -590,6 +722,8 @@ class KeyboardView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         longPressRunnable?.let { handler.removeCallbacks(it) }
         repeatRunnable?.let { handler.removeCallbacks(it) }
+        toneLongPress?.let { handler.removeCallbacks(it) }
+        stopFling()
         super.onDetachedFromWindow()
     }
 }
