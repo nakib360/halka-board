@@ -52,6 +52,9 @@ fn common_word(w: &str) -> Option<&'static str> {
 mod avro_data;
 use avro_data::{MatchType, Scope, CASE_SENSITIVE, CONSONANTS, PATTERNS, VOWELS};
 
+mod bangla_dict;
+use bangla_dict::{BANGLA_RANK, BANGLA_WORDS};
+
 fn is_vowel(c: char) -> bool {
     VOWELS.contains(c.to_ascii_lowercase())
 }
@@ -224,6 +227,169 @@ pub fn suggest(prefix: &str) -> Vec<String> {
     out
 }
 
+// ---------- Bangla suggestions ----------
+
+/// The Avro engine emits precomposed য়/ড়/ঢ়; the dictionary (like the
+/// common-word overrides) stores them decomposed. Normalize before
+/// matching so prefixes compare equal.
+fn normalize_bn(s: &str) -> String {
+    if !s.contains(['\u{9df}', '\u{9dc}', '\u{9dd}']) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 3);
+    for c in s.chars() {
+        match c {
+            '\u{9df}' => out.push_str("য\u{9bc}"),
+            '\u{9dc}' => out.push_str("ড\u{9bc}"),
+            '\u{9dd}' => out.push_str("ঢ\u{9bc}"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const KAR: &[char] = &['া', 'ি', 'ী', 'ু', 'ূ', 'ৃ', 'ে', 'ৈ', 'ো', 'ৌ'];
+
+/// Append dictionary words starting with `prefix` to `out` (best
+/// frequency rank first, at most 4 total), skipping `bn` itself: the
+/// exact transliteration already sits in the center slot, so side
+/// suggestions are completions or alternatives, never a repeat.
+/// In trimmed mode (prefix = bn minus its final vowel sign) a candidate
+/// must continue with a consonant: a different vowel sign on the same
+/// consonant would contradict the vowel the user typed (আমি -> আমরা is
+/// offered, আমার is not).
+fn collect_prefix(prefix: &str, bn: &str, trimmed: bool, out: &mut Vec<&'static str>) {
+    let start = BANGLA_WORDS.partition_point(|w| *w < prefix);
+    let end = start + BANGLA_WORDS[start..].partition_point(|w| w.starts_with(prefix));
+    let prefix_chars = prefix.chars().count();
+    let mut cands: Vec<(u16, &'static str)> = Vec::new();
+    for i in start..end {
+        let w = BANGLA_WORDS[i];
+        if w == bn || out.contains(&w) {
+            continue;
+        }
+        if trimmed {
+            if w.chars().count() <= prefix_chars {
+                continue;
+            }
+            match w[prefix.len()..].chars().next() {
+                Some(c) if KAR.contains(&c) || matches!(c, '্' | '়' | 'ং' | 'ঃ' | 'ঁ') => {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        cands.push((BANGLA_RANK[i], w));
+    }
+    cands.sort_by_key(|c| c.0);
+    for (_, w) in cands {
+        if out.len() == 4 {
+            break;
+        }
+        out.push(w);
+    }
+}
+
+/// Consonant skeleton of a Bangla word: vowel signs and independent
+/// vowels dropped, aspirated/retroflex/sibilant variants folded to one
+/// representative, so phonetic misspellings still match (শুন্দর and
+/// সুন্দর share the skeleton সন্দর; করচ and করছি share করচ).
+fn skeleton_char(c: char) -> Option<char> {
+    Some(match c {
+        'া' | 'ি' | 'ী' | 'ু' | 'ূ' | 'ৃ' | 'ে' | 'ৈ' | 'ো' | 'ৌ' | '্' | '়'
+        | 'ং' | 'ঃ' | 'ঁ' => return None,
+        // independent vowels are kept (folded): dropping them would let
+        // এদিকে match দাকা on skeleton দক
+        'অ' => 'আ',
+        'ঈ' => 'ই',
+        'ঊ' => 'উ',
+        'ঐ' => 'এ',
+        'ঔ' => 'ও',
+        'খ' => 'ক',
+        'ঘ' => 'গ',
+        'ছ' => 'চ',
+        'জ' | 'ঝ' => 'য',
+        'ট' | 'ঠ' | 'থ' => 'ত',
+        'ড' | 'ঢ' | 'ধ' => 'দ',
+        'ফ' => 'প',
+        'ভ' => 'ব',
+        'শ' | 'ষ' => 'স',
+        'ণ' | 'ঞ' => 'ন',
+        c => c,
+    })
+}
+
+fn collect_skeleton(bn: &str, out: &mut Vec<&'static str>) {
+    let skel: Vec<char> = bn.chars().filter_map(skeleton_char).collect();
+    if skel.len() < 2 {
+        return;
+    }
+    let mut cands: Vec<(u16, &'static str)> = Vec::new();
+    for (i, w) in BANGLA_WORDS.iter().enumerate() {
+        if *w == bn {
+            continue;
+        }
+        // candidate skeleton must start with bn's and be at most one
+        // consonant longer, so completions stay close to what was typed
+        let mut n = 0usize;
+        let mut ok = true;
+        for c in w.chars().filter_map(skeleton_char) {
+            if n < skel.len() && c != skel[n] {
+                ok = false;
+                break;
+            }
+            n += 1;
+            if n > skel.len() + 1 {
+                ok = false;
+                break;
+            }
+        }
+        if ok && n >= skel.len() {
+            cands.push((BANGLA_RANK[i], w));
+        }
+    }
+    cands.sort_by_key(|c| c.0);
+    for (_, w) in cands.into_iter().take(4) {
+        out.push(w);
+    }
+}
+
+/// Top Bangla side suggestions (up to 4) for roman input being composed
+/// in Avro mode. The transliteration itself is excluded (the IME shows
+/// it in the center slot). Tiers: exact prefix completions of the
+/// transliteration; then prefix with the final vowel sign trimmed
+/// (trailing-vowel mismatch, e.g. আমি -> আমরা); then, only if nothing
+/// matched, consonant-skeleton match for phonetic misspellings
+/// (kemn -> কেমন, shundor -> সুন্দর). Ranked by dictionary frequency.
+pub fn suggest_bangla(roman: &str) -> Vec<String> {
+    if roman.is_empty()
+        || roman.len() > 24
+        || !roman.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        return Vec::new();
+    }
+    let bn = normalize_bn(&transliterate_word(roman));
+    if bn.is_empty() || !bn.chars().all(|c| ('\u{980}'..='\u{9ff}').contains(&c)) {
+        return Vec::new();
+    }
+    let mut out: Vec<&'static str> = Vec::with_capacity(4);
+    collect_prefix(&bn, &bn, false, &mut out);
+    if out.len() < 4 {
+        if let Some(last) = bn.chars().last() {
+            if KAR.contains(&last) || matches!(last, 'ং' | 'ঃ' | 'ঁ') {
+                let trimmed = &bn[..bn.len() - last.len_utf8()];
+                if trimmed.chars().count() >= 2 {
+                    collect_prefix(trimmed, &bn, true, &mut out);
+                }
+            }
+        }
+    }
+    if out.is_empty() && roman.len() >= 3 {
+        collect_skeleton(&bn, &mut out);
+    }
+    out.into_iter().map(|w| w.to_string()).collect()
+}
+
 // ---------- C ABI ----------
 /// Returns a heap C string; caller must free with hb_free. Null on bad input.
 #[no_mangle]
@@ -242,6 +408,17 @@ pub extern "C" fn hb_suggest(prefix: *const c_char) -> *mut c_char {
     if prefix.is_null() { return std::ptr::null_mut(); }
     let s = unsafe { CStr::from_ptr(prefix) }.to_string_lossy();
     match CString::new(suggest(&s).join("\n")) {
+        Ok(c) => c.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Returns Bangla suggestions joined by '\n' as a heap C string; free with hb_free.
+#[no_mangle]
+pub extern "C" fn hb_suggest_bangla(roman: *const c_char) -> *mut c_char {
+    if roman.is_null() { return std::ptr::null_mut(); }
+    let s = unsafe { CStr::from_ptr(roman) }.to_string_lossy();
+    match CString::new(suggest_bangla(&s).join("\n")) {
         Ok(c) => c.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
@@ -301,6 +478,14 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_suggest(
 ) -> JString {
     let s = unsafe { jstring_to_string(env, prefix) };
     unsafe { string_to_jstring(env, &suggest(&s).join("\n")) }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_nakib_halkaboard_RustCore_suggestBangla(
+    env: JNIEnv, _class: JObject, roman: JString,
+) -> JString {
+    let s = unsafe { jstring_to_string(env, roman) };
+    unsafe { string_to_jstring(env, &suggest_bangla(&s).join("\n")) }
 }
 
 #[cfg(test)]
@@ -367,6 +552,53 @@ mod tests {
         let s = suggest("th");
         assert!(!s.is_empty());
         assert!(s.iter().all(|w| w.starts_with("th")));
+    }
+    #[test]
+    fn bangla_dict_invariants() {
+        // binary search in collect_prefix relies on strict sort order
+        assert!(BANGLA_WORDS.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(BANGLA_WORDS.len(), BANGLA_RANK.len());
+        assert!((2000..=5000).contains(&BANGLA_WORDS.len()));
+        let mut ranks = BANGLA_RANK.to_vec();
+        ranks.sort_unstable();
+        assert!(ranks.iter().enumerate().all(|(i, r)| *r as usize == i));
+        for w in BANGLA_WORDS {
+            assert!(!w.is_empty());
+            assert!(w.chars().all(|c| ('\u{980}'..='\u{9ff}').contains(&c)), "{w}");
+        }
+        for must in ["আছো", "ঢাকা", "ভালো", "টাকা", "কম্পিউটার", "ভাই", "কেমন", "আমি"] {
+            assert!(BANGLA_WORDS.binary_search(&must).is_ok(), "{must}");
+        }
+    }
+    #[test]
+    fn bangla_suggestions() {
+        for roman in ["bha", "kemo", "ami", "kemn", "korc", "shundor", "daka",
+                      "bhal", "taka", "bhalo", "ekho", "bondh", "a", "ha"] {
+            println!("{roman} -> {} | {:?}", transliterate(roman), suggest_bangla(roman));
+        }
+        let bha = suggest_bangla("bha");
+        assert!(bha.iter().any(|w| w == "ভালো"), "{bha:?}");
+        assert!(bha.iter().any(|w| w == "ভাই"), "{bha:?}");
+        assert!(suggest_bangla("kemo").iter().any(|w| w == "কেমন"));
+        assert!(suggest_bangla("bhal").iter().any(|w| w == "ভালো"));
+        // exact transliteration is the center slot, never a side repeat
+        let ami = suggest_bangla("ami");
+        assert!(!ami.iter().any(|w| w == "আমি"), "{ami:?}");
+        assert!(ami.iter().any(|w| w == "আমরা"), "{ami:?}");
+        assert!(!suggest_bangla("taka").iter().any(|w| w == "টাকা"));
+        assert!(!suggest_bangla("bhalo").iter().any(|w| w == "ভালো"));
+        // phonetic misspellings via consonant skeleton
+        assert!(suggest_bangla("kemn").iter().any(|w| w == "কেমন"));
+        assert!(suggest_bangla("korc").iter().any(|w| w == "করছি" || w == "করছে"));
+        assert!(suggest_bangla("shundor").iter().any(|w| w == "সুন্দর"));
+        assert!(suggest_bangla("daka").iter().any(|w| w == "ঢাকা"));
+        // empty / short / non-letter input is safe
+        assert!(suggest_bangla("").is_empty());
+        assert!(suggest_bangla("taka.").is_empty());
+        assert!(suggest_bangla("123").is_empty());
+        assert!(suggest_bangla("ha").iter().any(|w| w == "হ্যালো"));
+        let a = suggest_bangla("a");
+        assert!(a.iter().all(|w| w.starts_with('আ')), "{a:?}");
     }
 }
 

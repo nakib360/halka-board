@@ -20,6 +20,9 @@ object RustCore {
     private external fun suggest(prefix: String): String
 
     @JvmStatic
+    private external fun suggestBangla(roman: String): String
+
+    @JvmStatic
     private external fun themeColors(index: Int): String
 
     @JvmStatic
@@ -37,5 +40,12 @@ object RustCore {
     fun suggestSafe(prefix: String): List<String> =
         if (loaded) runCatching {
             suggest(prefix).split('\n').filter { it.isNotEmpty() }
+        }.getOrDefault(emptyList()) else emptyList()
+
+    /** Bangla side suggestions for roman composing input (excludes the
+     *  transliteration itself, which the IME shows in the center slot). */
+    fun suggestBanglaSafe(roman: String): List<String> =
+        if (loaded) runCatching {
+            suggestBangla(roman).split('\n').filter { it.isNotEmpty() }
         }.getOrDefault(emptyList()) else emptyList()
 }
