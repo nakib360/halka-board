@@ -12,10 +12,15 @@ is a fraction of mainstream keyboards. APK is ~1.2 MB.
 
 - English QWERTY with Shift (tap = next letter uppercase,
   double-tap = Caps Lock), long-press backspace repeat
-- **Bangla (Avro phonetic)** — type in English letters, get Bangla:
-  `ami` → আমি, `kemon acho` → কেমন আছো, `bangla` → বাংলা.
+- **Bangla (real Avro phonetic)** — type in English letters, get Bangla:
+  `ami` → আমি, `kemon acho` → কেমন আছো, `bangla` → বাংলা,
+  `bondhu` → বন্ধু, `bishwo` → বিশ্ব, `dhorrmo` → ধর্ম.
+  Capitals carry meaning (Shift+T = ট, Th = ঠ, S = শ, Sh = ষ, R = ড়);
+  `ng` = ং, `:` = ঃ, `^` = ঁ, `.` = ।, digits become ০-৯.
   Live composing preview in the suggestion bar; space commits.
-- Suggestion bar — top-3 English word suggestions from the first letter; adaptive enter key (Search/Go/Send/Done/Next)
+- Suggestion bar — slim bar, typed word in the middle with suggestions
+  on both sides; Gboard-style key-press preview bubble; adaptive enter
+  key (Search/Go/Send/Done/Next); smooth accelerating backspace
 - Emoji panel — all 3,773 fully-qualified Emoji 15.1 emojis: 2,018 in
   9 Gboard-style categories + Recent, 1,755 skin-tone variants via
   long-press picker, fling-scrolling grid, system font

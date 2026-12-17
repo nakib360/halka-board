@@ -791,7 +791,7 @@ class KeyboardView(context: Context) : View(context) {
                     val pp = pointerKeys[previewPointerId]
                     if (pi >= 0 && pp != null) movePreview(pp, event.getX(pi))
                 }
-                if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
+                if (mode == KbMode.EMOJI && emojiTouchActive) {
                     handleEmojiMove(event)
                 } else if (altPopup.isNotEmpty()) {
                     val i = event.findPointerIndex(altPointerId)
