@@ -1,1 +1,74 @@
-# halka-board
+# HalkaBoard — হালকা কিবোর্ড
+
+A very low-RAM Android keyboard (IME) built for 2 GB RAM phones like the
+Realme C11, where heavy keyboards (Gboard etc.) get killed by the system
+and refuse to open.
+
+**Design goals:** one Canvas-drawn View, no Compose/WebView, no image
+assets, no internet permission, no background services. Target RAM use
+is a fraction of mainstream keyboards. APK is ~1.2 MB.
+
+## Features (phase 1)
+
+- English QWERTY with Shift (tap = next letter uppercase,
+  double-tap = Caps Lock), long-press backspace repeat
+- **Bangla (Avro phonetic)** — type in English letters, get Bangla:
+  `ami` → আমি, `kemon acho` → কেমন আছো, `bangla` → বাংলা.
+  Live composing preview in the suggestion bar; space commits.
+- Suggestion bar — top-3 English word suggestions while typing
+- Toolbar — Copy, Paste, Cut, Select All
+- Emoji panel (~120 emojis, system font, paged)
+- Numbers/symbols pages (?123, =\<)
+- Long-press alternate characters (à á â…, punctuation on `.`)
+- Dark theme, key-press highlight, light vibration
+- **No INTERNET permission** — nothing you type leaves the phone
+
+## Architecture
+
+- **Kotlin (thin layer):** `HalkaImeService` (InputMethodService) +
+  `KeyboardView` (single custom Canvas View) + `MainActivity` (setup).
+  No AndroidX, no AppCompat, no Compose.
+- **Rust core** (`rust-core/`, compiled to `libhalkaboard_core.so`):
+  Avro-style transliteration engine + English suggestion engine
+  (2,000-word list embedded, prefix match). Called from Kotlin via JNI
+  entry points implemented directly against the JNI vtable — zero
+  external crates.
+- minSdk 29 (Android 10), targetSdk 34, ABIs: arm64-v8a + armeabi-v7a.
+
+## Install
+
+1. Copy `HalkaBoard.apk` to the phone and install it
+   (allow "install from unknown sources" if asked).
+2. Open HalkaBoard → **১. কিবোর্ড চালু করো** → enable HalkaBoard.
+3. Back in the app → **২. HalkaBoard বেছে নাও** → select HalkaBoard.
+4. Type anywhere. EN/বাং button toggles English ⇄ Bangla (Avro).
+
+## Rebuild
+
+Prerequisites: JDK 17, Android SDK (platform 34, build-tools 34.0.0,
+NDK 26), Rust (rustup) with `aarch64-linux-android` and
+`armv7-linux-androideabi` targets, Kotlin compiler 1.9.24.
+
+```sh
+export HALKABOARD_KEYSTORE_PASSWORD='<your keystore password>'
+bash build-apk.sh   # rust .so + aapt2 + kotlinc + d8 + zipalign + sign
+```
+
+This produces a signed `HalkaBoard.apk` in the project root.
+Gradle files are included too, so the project also opens in
+Android Studio (`./gradlew assembleRelease` after generating the
+wrapper with a local Gradle).
+
+### Signing key
+
+`halkaboard.keystore` (password supplied via the `HALKABOARD_KEYSTORE_PASSWORD`
+environment variable, alias `halkaboard`) is
+**not committed to git** — keep a private backup. Future updates must
+be signed with the same key or Android will refuse to install them
+over the old version.
+
+## Status
+
+Phase 1 MVP. Built and verified on the build machine (APK structure,
+permissions, native libs, Rust unit tests). **Not yet tested on a real
+phone** — first on-device test is the next step.
