@@ -19,8 +19,20 @@ object RustCore {
     @JvmStatic
     private external fun suggest(prefix: String): String
 
+    @JvmStatic
+    private external fun themeColors(index: Int): String
+
+    @JvmStatic
+    private external fun clampSetting(kind: Int, value: Int): Int
+
     fun transliterateSafe(input: String): String =
         if (loaded) runCatching { transliterate(input) }.getOrDefault(input) else input
+
+    fun themeColorsSafe(index: Int): String =
+        if (loaded) runCatching { themeColors(index) }.getOrDefault("") else ""
+
+    fun clampSettingSafe(kind: Int, value: Int): Int =
+        if (loaded) runCatching { clampSetting(kind, value) }.getOrDefault(value) else value
 
     fun suggestSafe(prefix: String): List<String> =
         if (loaded) runCatching {
