@@ -17,6 +17,7 @@ interface KeyListener {
     /** Long-press alternate chosen after the base letter already fired on touch-down. */
     fun onAlternate(text: String)
     fun onBackspace(repeat: Boolean)
+    fun onBackspaceWord() { onBackspace(true) }
     fun onEnter()
     fun onSpace()
     fun onSuggestion(word: String)
@@ -675,13 +676,22 @@ class KeyboardView(context: Context) : View(context) {
         // fire immediately on touch-down: zero perceived typing lag
         fireKey(p.key)
         if (p.key.action == "DEL") {
+            val startTime = System.currentTimeMillis()
+            var interval = 45L
             repeatRunnable = object : Runnable {
                 override fun run() {
-                    listener?.onBackspace(true)
-                    handler.postDelayed(this, 50)
+                    val held = System.currentTimeMillis() - startTime
+                    if (held > 1500) {
+                        listener?.onBackspaceWord() // long hold: delete whole words
+                        handler.postDelayed(this, 180)
+                    } else {
+                        listener?.onBackspace(true)
+                        interval = maxOf(25L, interval - 3) // accelerate 45 -> 25 ms
+                        handler.postDelayed(this, interval)
+                    }
                 }
             }
-            handler.postDelayed(repeatRunnable!!, 380)
+            handler.postDelayed(repeatRunnable!!, 350)
         } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
             altPointerId = pointerId
             longPressRunnable = Runnable {

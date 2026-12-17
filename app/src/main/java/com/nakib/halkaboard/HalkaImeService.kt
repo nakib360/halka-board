@@ -221,6 +221,23 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
     }
 
+    override fun onBackspaceWord() {
+        val ic = currentInputConnection ?: return
+        if (composing.isNotEmpty()) {
+            composing.clear()
+            updateComposing()
+            return
+        }
+        val before = ic.getTextBeforeCursor(64, 0) ?: return
+        if (before.isEmpty()) return
+        var i = before.length
+        while (i > 0 && before[i - 1].isWhitespace()) i--
+        while (i > 0 && !before[i - 1].isWhitespace()) i--
+        ic.deleteSurroundingText(before.length - i, 0)
+        currentWord.clear()
+        keyboardView?.setSuggestions(emptyList())
+    }
+
     override fun onSuggestion(word: String) {
         buzz()
         val ic = currentInputConnection ?: return
