@@ -9,11 +9,14 @@ import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import android.view.inputmethod.EditorInfo
 
 /** Actions the keyboard sends to the IME service. */
 interface KeyListener {
     fun onText(text: String)
-    fun onBackspace()
+    /** Long-press alternate chosen after the base letter already fired on touch-down. */
+    fun onAlternate(text: String)
+    fun onBackspace(repeat: Boolean)
     fun onEnter()
     fun onSpace()
     fun onSuggestion(word: String)
@@ -22,80 +25,133 @@ interface KeyListener {
 
 enum class KbMode { ALPHA, SYMBOLS, EMOJI }
 
-private data class Key(
+private class Key(
     val label: String,
-    val action: String, // text to insert, or special: SHIFT, DEL, ENTER, SPACE, SYM, ABC, EMOJI, LANG, COMMA, PERIOD
+    val action: String,
     val weight: Float = 1f,
     val alternates: List<String> = emptyList()
-)
+) {
+    val upperLabel: String =
+        if (label.length == 1 && label[0].isLetter()) label.uppercase() else label
+    val isLetter: Boolean = label.length == 1 && label[0].isLetter()
+}
 
 /**
  * The whole keyboard is this ONE custom View, drawn on Canvas.
- * No layouts, no images, no Compose — minimal RAM for 2 GB devices.
+ * Performance rules (2 GB RAM devices): keys fire on ACTION_DOWN,
+ * no allocations in onDraw/onTouchEvent, precomputed paints/colors/rows,
+ * partial invalidation of only the pressed key / bar.
  */
 class KeyboardView(context: Context) : View(context) {
-    companion object {
-        private val COLOR_ACCENT = Color.parseColor("#F5A623")
-        private val COLOR_TEXT = Color.parseColor("#E8EBF0")
-        private val COLOR_MUTED = Color.parseColor("#9AA3B2")
-    }
 
     var listener: KeyListener? = null
     var mode: KbMode = KbMode.ALPHA
         private set
     var banglaMode: Boolean = false
+        private set
     var shiftState: Int = 0 // 0 off, 1 once, 2 caps lock
+        private set
+    private var enterAction: Int = EditorInfo.IME_ACTION_NONE
 
     private var suggestions: List<String> = emptyList()
     private var composingPreview: String = ""
 
     private val density = resources.displayMetrics.density
-    private val dividerPaint = Paint().apply { color = Color.parseColor("#2A2E37"); strokeWidth = density }
-    private val barH = 46f * density
-    private val rowH = 54f * density
-    private val gap = 3f * density
+    private val barH = 48f * density
+    private val rowH = 56f * density
+    private val gapH = 3f * density   // horizontal half-gap unit
+    private val gapV = 3.5f * density // vertical half-gap unit
+    private val corner = 9f * density
 
-    private val bgPaint = Paint().apply { color = Color.parseColor("#16181D") }
-    private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#2A2E37") }
-    private val keyPressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#3D434F") }
-    private val specialPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#21242C") }
-    private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F5A623") }
+    // ---- precomputed paints / colors (never allocate in onDraw) ----
+    private val bgPaint = Paint().apply { color = 0xFF101114.toInt() }
+    private val keyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF2B2D33.toInt() }
+    private val keyPressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF454A55.toInt() }
+    private val specialPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1D1F24.toInt() }
+    private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF5A623.toInt() }
+    private val dividerPaint = Paint().apply { color = 0xFF2B2D33.toInt(); strokeWidth = density }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; textAlign = Paint.Align.CENTER
+        color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = 20f * density
     }
     private val smallTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#C9CED6"); textAlign = Paint.Align.CENTER
+        color = 0xFFD6DAE2.toInt(); textAlign = Paint.Align.CENTER; textSize = 14f * density
     }
     private val barTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E8EBF0"); textAlign = Paint.Align.CENTER
+        color = 0xFFE8EBF0.toInt(); textAlign = Paint.Align.CENTER; textSize = 16f * density
+    }
+    private val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER; textSize = 26f * density
+    }
+    private val tabPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER; textSize = 19f * density
     }
 
-    private data class Placed(val key: Key, val rect: RectF)
-    private var placed: List<Placed> = emptyList()
-    private var pressed: Placed? = null
+    private class Placed(val key: Key, val rect: RectF)
+    private val placed = ArrayList<Placed>(48)
+    private val pressedKeys = HashSet<Placed>()
+    private val pointerKeys = HashMap<Int, Placed>()
     private var altPopup: List<Placed> = emptyList()
     private var altSelected: Int = -1
-    private var emojiPage = 0
+    private var altPointerId: Int = -1
+    private var symbolPage2 = false
+
+    // ---- emoji state ----
+    private var emojiCategory = 0 // 0 = Recent, 1..9 = EmojiData categories
+    private var emojiScrollY = 0f
+    private var emojiTouchStartY = 0f
+    private var emojiLastY = 0f
+    private var emojiMoved = 0f
+    private var emojiPressedIndex = -1
+    private val prefs = context.getSharedPreferences("halka", Context.MODE_PRIVATE)
+    private var recentEmojis: MutableList<String> =
+        (prefs.getString("recent_emoji", "") ?: "").split(' ').filter { it.isNotEmpty() }.toMutableList()
 
     private val handler = Handler(Looper.getMainLooper())
     private var longPressRunnable: Runnable? = null
     private var repeatRunnable: Runnable? = null
     private var lastShiftTap = 0L
 
-    fun setSuggestions(list: List<String>) { suggestions = list; invalidate() }
-    fun setComposingPreview(text: String) { composingPreview = text; invalidate() }
+    // ---- public API ----
+    fun setSuggestions(list: List<String>) {
+        if (list == suggestions) return
+        suggestions = list
+        invalidate(0, 0, width, barH.toInt())
+    }
 
-    fun setMode(m: KbMode) { mode = m; layoutKeys(); requestLayout(); invalidate() }
-    fun setBanglaMode(b: Boolean) { banglaMode = b; layoutKeys(); invalidate() }
+    fun setComposingPreview(text: String) {
+        if (text == composingPreview) return
+        composingPreview = text
+        invalidate(0, 0, width, barH.toInt())
+    }
+
+    fun setMode(m: KbMode) {
+        mode = m
+        if (m == KbMode.EMOJI) { emojiScrollY = 0f }
+        layoutKeys()
+        requestLayout()
+        invalidate()
+    }
+
+    fun setBanglaMode(b: Boolean) {
+        banglaMode = b
+        layoutKeys() // labels (EN/BN, space) depend on mode
+        invalidate()
+    }
+
+    fun setEnterAction(action: Int) {
+        if (action == enterAction) return
+        enterAction = action
+        invalidate()
+    }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         val w = MeasureSpec.getSize(widthSpec)
-        val rows = if (mode == KbMode.EMOJI) 5 else 4
-        setMeasuredDimension(w, (barH + rows * rowH + gap * 2).toInt())
+        setMeasuredDimension(w, (barH + 4 * rowH + gapV * 2).toInt())
     }
 
-    private fun alphaRows(): List<List<Key>> {
-        val alt = mapOf(
+    // ---- layouts (precomputed rows; dynamic labels resolved at draw time) ----
+    private companion object {
+        val ALT = mapOf(
             "a" to listOf("à", "á", "â", "ä", "ã", "å", "æ"),
             "e" to listOf("è", "é", "ê", "ë"),
             "i" to listOf("ì", "í", "î", "ï"),
@@ -104,127 +160,77 @@ class KeyboardView(context: Context) : View(context) {
             "n" to listOf("ñ"), "c" to listOf("ç"), "s" to listOf("ß", "ś"),
             "y" to listOf("ý", "ÿ"), "l" to listOf("ł"), "z" to listOf("ź", "ż")
         )
-        fun letters(s: String) = s.map { Key(it.toString(), it.toString(), 1f, alt[it.toString()] ?: emptyList()) }
-        return listOf(
+        fun letters(s: String): List<Key> =
+            s.map { Key(it.toString(), it.toString(), 1f, ALT[it.toString()] ?: emptyList()) }
+        fun keys(s: List<String>): List<Key> = s.map { Key(it, it) }
+        fun bottomRow(symLabel: String, symAction: String): List<Key> = listOf(
+            Key(symLabel, symAction, 1.5f),
+            Key("EN", "LANG", 1.1f),
+            Key("😀", "EMOJI", 1f),
+            Key(",", ",", 0.9f),
+            Key("English", "SPACE", 4.6f),
+            Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+            Key("⏎", "ENTER", 1.6f)
+        )
+        val ALPHA_ROWS: List<List<Key>> = listOf(
             letters("qwertyuiop"),
             letters("asdfghjkl"),
             listOf(Key("⇧", "SHIFT", 1.5f)) + letters("zxcvbnm") + listOf(Key("⌫", "DEL", 1.5f)),
-            listOf(
-                Key("?123", "SYM", 1.4f),
-                Key(if (banglaMode) "বাং" else "EN", "LANG", 1.1f),
-                Key("😀", "EMOJI", 1f),
-                Key(",", ",", 0.9f),
-                Key(if (banglaMode) "বাংলা (Avro)" else "English", "SPACE", 4.2f),
-                Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
-                Key("⏎", "ENTER", 1.5f)
-            )
+            bottomRow("?123", "SYM")
         )
-    }
-
-    private fun symbolRows(): List<List<Key>> {
-        fun keys(s: List<String>) = s.map { Key(it, it) }
-        return listOf(
+        val SYM_ROWS: List<List<Key>> = listOf(
             keys(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")),
             keys(listOf("@", "#", "৳", "%", "&", "-", "+", "(", ")", "/")),
             listOf(Key("=\\<", "SYM2", 1.5f)) +
                 keys(listOf("*", "\"", "'", ":", ";", "!", "?")) +
                 listOf(Key("⌫", "DEL", 1.5f)),
-            listOf(
-                Key("ABC", "ABC", 1.4f),
-                Key(if (banglaMode) "বাং" else "EN", "LANG", 1.1f),
-                Key("😀", "EMOJI", 1f),
-                Key(",", ",", 0.9f),
-                Key(" ", "SPACE", 4.2f),
-                Key(".", ".", 0.9f),
-                Key("⏎", "ENTER", 1.5f)
-            )
+            bottomRow("ABC", "ABC")
         )
-    }
-
-    private fun symbol2Rows(): List<List<Key>> {
-        fun keys(s: List<String>) = s.map { Key(it, it) }
-        return listOf(
+        val SYM2_ROWS: List<List<Key>> = listOf(
             keys(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ")),
             keys(listOf("£", "¥", "€", "¢", "^", "°", "=", "{", "}", "\\")),
             listOf(Key("?123", "SYM", 1.5f)) +
                 keys(listOf("[", "]", "<", ">", "_", "©", "®")) +
                 listOf(Key("⌫", "DEL", 1.5f)),
+            bottomRow("ABC", "ABC")
+        )
+        val EMOJI_BOTTOM: List<List<Key>> = listOf(
             listOf(
-                Key("ABC", "ABC", 1.4f),
-                Key(if (banglaMode) "বাং" else "EN", "LANG", 1.1f),
-                Key("😀", "EMOJI", 1f),
+                Key("ABC", "ABC", 1.6f),
+                Key("EN", "LANG", 1.1f),
                 Key(",", ",", 0.9f),
-                Key(" ", "SPACE", 4.2f),
+                Key("English", "SPACE", 4.6f),
                 Key(".", ".", 0.9f),
-                Key("⏎", "ENTER", 1.5f)
+                Key("⌫", "DEL", 1.5f),
+                Key("⏎", "ENTER", 1.6f)
             )
         )
     }
 
-    private var symbolPage2 = false
-
-    private val emojis = listOf(
-        "😀", "😁", "😂", "🤣", "😊", "😍", "😘", "😎", "🤔", "😴",
-        "😭", "😡", "🥺", "😱", "🤯", "🥳", "😇", "🙃", "😉", "😌",
-        "❤️", "🧡", "💛", "💚", "💙", "💜", "🖤", "💔", "💯", "🔥",
-        "👍", "👎", "👏", "🙏", "🤲", "💪", "👌", "✌️", "🤟", "👋",
-        "🎉", "🎂", "🎁", "🌹", "🌸", "☀️", "🌙", "⭐", "⚡", "🌧️",
-        "🍔", "🍕", "🍟", "🍗", "🍚", "🍵", "☕", "🥤", "🍎", "🍌",
-        "⚽", "🏏", "🎮", "🎵", "📱", "💻", "📚", "✏️", "💰", "🚗",
-        "🐱", "🐶", "🐦", "🐟", "🦋", "🌳", "🏠", "🕌", "🇧🇩", "✅",
-        "❌", "⚠️", "💡", "🔔", "⏰", "📅", "✈️", "🚀", "🎯", "🏆",
-        "😴", "🤒", "🤧", "😷", "🥵", "🥶", "🤠", "👑", "💎", "🎈",
-        "🙂", "😐", "😑", "🙄", "😏", "😬", "🤐", "🤫", "🤭", "🫡",
-        "🥰", "😋", "😛", "😜", "🤪", "😝", "🤑", "🤗", "🤨", "🧐"
-    )
-
-    private fun emojiRows(): List<List<Key>> {
-        val perPage = 40
-        val pages = (emojis.size + perPage - 1) / perPage
-        if (emojiPage >= pages) emojiPage = 0
-        val slice = emojis.subList(emojiPage * perPage, minOf((emojiPage + 1) * perPage, emojis.size))
-        val rows = mutableListOf<List<Key>>()
-        var i = 0
-        while (i < slice.size) {
-            rows.add(slice.subList(i, minOf(i + 10, slice.size)).map { Key(it, it) })
-            i += 10
-        }
-        while (rows.size < 4) rows.add(emptyList())
-        rows.add(listOf(
-            Key("ABC", "ABC", 1.6f),
-            Key("◀", "EMOJI_PREV", 1f),
-            Key("${emojiPage + 1}/$pages", "NONE", 1.4f),
-            Key("▶", "EMOJI_NEXT", 1f),
-            Key(" ", "SPACE", 3f),
-            Key("⌫", "DEL", 1.6f)
-        ))
-        return rows
-    }
-
     private fun currentRows(): List<List<Key>> = when (mode) {
-        KbMode.ALPHA -> alphaRows()
-        KbMode.SYMBOLS -> if (symbolPage2) symbol2Rows() else symbolRows()
-        KbMode.EMOJI -> emojiRows()
+        KbMode.ALPHA -> ALPHA_ROWS
+        KbMode.SYMBOLS -> if (symbolPage2) SYM2_ROWS else SYM_ROWS
+        KbMode.EMOJI -> EMOJI_BOTTOM
     }
 
     private fun layoutKeys() {
+        placed.clear()
+        if (width == 0) return
         val rows = currentRows()
-        val result = mutableListOf<Placed>()
-        var y = barH + gap
+        // emoji mode: bottom row sits at the very bottom, grid above it
+        var y = if (mode == KbMode.EMOJI) height - rowH - gapV else barH + gapV
         for (row in rows) {
-            if (row.isEmpty()) { y += rowH; continue }
-            val totalWeight = row.sumOf { it.weight.toDouble() }.toFloat()
-            // center shorter rows (e.g. asdfghjkl)
-            val unit = (width - gap * 2) / maxOf(totalWeight, 10f)
-            var x = gap + (width - gap * 2 - unit * totalWeight) / 2f
+            var totalWeight = 0f
+            for (k in row) totalWeight += k.weight
+            val unit = (width - gapH * 2) / maxOf(totalWeight, 10f)
+            var x = gapH + (width - gapH * 2 - unit * totalWeight) / 2f
             for (key in row) {
                 val w = unit * key.weight
-                result.add(Placed(key, RectF(x + gap / 2, y + gap / 2, x + w - gap / 2, y + rowH - gap / 2)))
+                placed.add(Placed(key, RectF(x + gapH / 2, y + gapV / 2, x + w - gapH / 2, y + rowH - gapV / 2)))
                 x += w
             }
             y += rowH
         }
-        placed = result
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -232,85 +238,178 @@ class KeyboardView(context: Context) : View(context) {
         layoutKeys()
     }
 
+    // ---- drawing ----
     override fun onDraw(canvas: Canvas) {
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
-        drawBar(canvas)
-        if (placed.isEmpty()) layoutKeys()
-        textPaint.textSize = 19f * density
-        smallTextPaint.textSize = 13f * density
-        for (p in placed) {
-            val isSpecial = p.key.action.length > 1
-            val paint = when {
-                p == pressed -> keyPressPaint
-                p.key.action == "ENTER" -> accentPaint
-                p.key.action == "SHIFT" && shiftState > 0 -> accentPaint
-                isSpecial -> specialPaint
-                else -> keyPaint
-            }
-            canvas.drawRoundRect(p.rect, 8f * density, 8f * density, paint)
-            var label = p.key.label
-            if (mode == KbMode.ALPHA && label.length == 1 && label[0].isLetter() && shiftState > 0)
-                label = label.uppercase()
-            val paintForText = if (label.length > 2 && p.key.action != "SPACE") smallTextPaint else textPaint
-            if (p.key.action == "ENTER" || (p.key.action == "SHIFT" && shiftState > 0)) {
-                paintForText.color = Color.parseColor("#16181D")
-            }
-            val ty = p.rect.centerY() - (paintForText.descent() + paintForText.ascent()) / 2
-            canvas.drawText(label, p.rect.centerX(), ty, paintForText)
-            paintForText.color = if (paintForText == smallTextPaint)
-                Color.parseColor("#C9CED6") else Color.WHITE
-            if (p.key.action == "SHIFT" && shiftState == 2) {
-                canvas.drawCircle(p.rect.centerX(), p.rect.bottom - 7f * density, 2.5f * density,
-                    Paint().apply { color = Color.parseColor("#16181D") })
-            }
+        if (mode == KbMode.EMOJI) {
+            drawEmojiTabs(canvas)
+            drawEmojiGrid(canvas)
+        } else {
+            drawSuggestionBar(canvas)
         }
-        // alternates popup
+        if (placed.isEmpty()) layoutKeys()
+        for (p in placed) drawKey(canvas, p)
         for ((idx, p) in altPopup.withIndex()) {
-            canvas.drawRoundRect(p.rect, 8f * density, 8f * density,
+            canvas.drawRoundRect(p.rect, corner, corner,
                 if (idx == altSelected) accentPaint else keyPressPaint)
+            textPaint.color = if (idx == altSelected) 0xFF101114.toInt() else Color.WHITE
             val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
-            textPaint.color = if (idx == altSelected) Color.parseColor("#16181D") else Color.WHITE
             canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
-            textPaint.color = Color.WHITE
+        }
+        textPaint.color = Color.WHITE
+    }
+
+    private fun drawKey(canvas: Canvas, p: Placed) {
+        val action = p.key.action
+        val paint = when {
+            pressedKeys.contains(p) -> keyPressPaint
+            action == "ENTER" -> accentPaint
+            action == "SHIFT" && shiftState > 0 -> accentPaint
+            action.length > 1 -> specialPaint
+            else -> keyPaint
+        }
+        canvas.drawRoundRect(p.rect, corner, corner, paint)
+        val label = when (action) {
+            "LANG" -> if (banglaMode) "BN" else "EN"
+            "SPACE" -> if (banglaMode) "বাংলা" else "English"
+            "ENTER" -> enterLabel()
+            else -> if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0)
+                p.key.upperLabel else p.key.label
+        }
+        val tp = if (label.length > 2 && action != "SPACE") smallTextPaint else textPaint
+        val oldColor = tp.color
+        if (action == "ENTER" || (action == "SHIFT" && shiftState > 0)) tp.color = 0xFF101114.toInt()
+        if (action == "SPACE") tp.color = 0xFF9AA3B2.toInt()
+        val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
+        canvas.drawText(label, p.rect.centerX(), ty, tp)
+        tp.color = oldColor
+        if (action == "SHIFT" && shiftState == 2) {
+            canvas.drawCircle(p.rect.centerX(), p.rect.bottom - 7f * density, 2.5f * density, bgPaint)
         }
     }
 
-    private fun drawBar(canvas: Canvas) {
-        // Suggestion bar: full width, 3 slots (toolbar removed per user request)
+    private fun enterLabel(): String = when (enterAction) {
+        EditorInfo.IME_ACTION_SEARCH -> "🔍"
+        EditorInfo.IME_ACTION_GO -> "Go"
+        EditorInfo.IME_ACTION_SEND -> "Send"
+        EditorInfo.IME_ACTION_DONE -> "Done"
+        EditorInfo.IME_ACTION_NEXT -> "Next"
+        EditorInfo.IME_ACTION_PREVIOUS -> "Prev"
+        else -> "⏎"
+    }
+
+    private fun drawSuggestionBar(canvas: Canvas) {
         if (composingPreview.isNotEmpty()) {
-            barTextPaint.textSize = 18f * density
-            barTextPaint.color = COLOR_ACCENT
+            barTextPaint.textSize = 19f * density
+            barTextPaint.color = 0xFFF5A623.toInt()
+            barTextPaint.isFakeBoldText = true
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
             canvas.drawText(composingPreview, width / 2f, ty, barTextPaint)
+            barTextPaint.isFakeBoldText = false
         } else if (suggestions.isNotEmpty()) {
             barTextPaint.textSize = 16f * density
             val slotW = width / 3f
-            for ((i, s) in suggestions.take(3).withIndex()) {
-                barTextPaint.color = if (i == 0) COLOR_TEXT else COLOR_MUTED
+            val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
+            for (i in 0 until minOf(3, suggestions.size)) {
+                barTextPaint.color = if (i == 0) 0xFFE8EBF0.toInt() else 0xFF9AA3B2.toInt()
                 barTextPaint.isFakeBoldText = i == 0
-                val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-                canvas.drawText(s, slotW * i + slotW / 2, ty, barTextPaint)
+                canvas.drawText(suggestions[i], slotW * i + slotW / 2, ty, barTextPaint)
                 if (i > 0) canvas.drawLine(slotW * i, barH * 0.25f, slotW * i, barH * 0.75f, dividerPaint)
             }
             barTextPaint.isFakeBoldText = false
         }
     }
 
-    private fun barTap(x: Float): Boolean {
-        if (suggestions.isNotEmpty() && composingPreview.isEmpty()) {
-            val slotW = width / 3f
-            val idx = (x / slotW).toInt()
-            if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
+    // ---- emoji panel ----
+    private fun currentEmojis(): List<String> =
+        if (emojiCategory == 0) recentEmojis else EmojiData.emojis(emojiCategory - 1)
+
+    private fun drawEmojiTabs(canvas: Canvas) {
+        val tabs = EmojiData.categoryIcons.size + 1 // + Recent
+        val tabW = width / tabs.toFloat()
+        val ty = barH / 2 - (tabPaint.descent() + tabPaint.ascent()) / 2
+        for (i in 0 until tabs) {
+            val cx = tabW * i + tabW / 2
+            if (i == emojiCategory) {
+                canvas.drawRoundRect(
+                    RectF(tabW * i + 4f * density, 6f * density, tabW * (i + 1) - 4f * density, barH - 6f * density),
+                    corner, corner, keyPaint)
+            }
+            canvas.drawText(if (i == 0) "🕘" else EmojiData.categoryIcons[i - 1], cx, ty, tabPaint)
         }
-        return true
     }
 
-    private fun findKey(x: Float, y: Float): Placed? =
-        placed.firstOrNull { it.rect.contains(x, y) }
-            ?: placed.minByOrNull {
-                val dx = x - it.rect.centerX(); val dy = y - it.rect.centerY()
-                dx * dx + dy * dy
-            }?.takeIf { y > barH }
+    private fun emojiGridTop() = barH
+    private fun emojiGridBottom() = height - rowH - gapV * 2
+    private fun emojiCellW() = width / 8f
+    private fun emojiCellH() = 52f * density
+
+    private fun drawEmojiGrid(canvas: Canvas) {
+        val list = currentEmojis()
+        val top = emojiGridTop(); val bottom = emojiGridBottom()
+        val cellW = emojiCellW(); val cellH = emojiCellH()
+        if (list.isEmpty()) {
+            barTextPaint.color = 0xFF9AA3B2.toInt()
+            barTextPaint.textSize = 15f * density
+            canvas.drawText("No recent emojis yet", width / 2f, (top + bottom) / 2, barTextPaint)
+            return
+        }
+        val firstRow = (emojiScrollY / cellH).toInt()
+        val visibleRows = ((bottom - top) / cellH).toInt() + 2
+        val ty0 = -(emojiPaint.descent() + emojiPaint.ascent()) / 2
+        canvas.save()
+        canvas.clipRect(0f, top, width.toFloat(), bottom)
+        for (row in firstRow until firstRow + visibleRows) {
+            val y = top + row * cellH - emojiScrollY
+            if (y + cellH < top || y > bottom) continue
+            for (col in 0 until 8) {
+                val idx = row * 8 + col
+                if (idx >= list.size) break
+                val cx = col * cellW + cellW / 2
+                if (idx == emojiPressedIndex) {
+                    canvas.drawRoundRect(
+                        RectF(col * cellW + 3f * density, y + 3f * density,
+                            (col + 1) * cellW - 3f * density, y + cellH - 3f * density),
+                        corner, corner, keyPressPaint)
+                }
+                canvas.drawText(list[idx], cx, y + cellH / 2 + ty0, emojiPaint)
+            }
+        }
+        canvas.restore()
+    }
+
+    private fun maxEmojiScroll(): Float {
+        val rows = (currentEmojis().size + 7) / 8
+        val content = rows * emojiCellH()
+        val viewport = emojiGridBottom() - emojiGridTop()
+        return maxOf(0f, content - viewport)
+    }
+
+    private fun pickEmoji(emoji: String) {
+        listener?.onText(emoji)
+        recentEmojis.remove(emoji)
+        recentEmojis.add(0, emoji)
+        while (recentEmojis.size > 40) recentEmojis.removeAt(recentEmojis.size - 1)
+        prefs.edit().putString("recent_emoji", recentEmojis.joinToString(" ")).apply()
+    }
+
+    // ---- touch ----
+    private fun invalidateRect(r: RectF) {
+        invalidate(r.left.toInt() - 2, r.top.toInt() - 2, r.right.toInt() + 2, r.bottom.toInt() + 2)
+    }
+
+    private fun findKey(x: Float, y: Float): Placed? {
+        for (p in placed) if (p.rect.contains(x, y)) return p
+        // nearest-key fallback inside the key area (fast typing on gaps)
+        var best: Placed? = null
+        var bestDist = Float.MAX_VALUE
+        for (p in placed) {
+            val dx = x - p.rect.centerX(); val dy = y - p.rect.centerY()
+            val d = dx * dx + dy * dy
+            if (d < bestDist) { bestDist = d; best = p }
+        }
+        return best
+    }
 
     private fun fireKey(key: Key) {
         val l = listener ?: return
@@ -324,92 +423,149 @@ class KeyboardView(context: Context) : View(context) {
                     else -> 1
                 }
                 lastShiftTap = now
-                invalidate()
+                invalidate() // letter case labels change everywhere
             }
-            "DEL" -> l.onBackspace()
+            "DEL" -> l.onBackspace(false)
             "ENTER" -> l.onEnter()
             "SPACE" -> l.onSpace()
             "SYM" -> { symbolPage2 = false; setMode(KbMode.SYMBOLS) }
             "SYM2" -> { symbolPage2 = true; layoutKeys(); invalidate() }
             "ABC" -> setMode(KbMode.ALPHA)
             "EMOJI" -> setMode(KbMode.EMOJI)
-            "EMOJI_NEXT" -> { emojiPage++; layoutKeys(); invalidate() }
-            "EMOJI_PREV" -> { if (emojiPage > 0) emojiPage--; layoutKeys(); invalidate() }
             "LANG" -> l.onLanguageToggle()
-            "NONE" -> {}
             else -> {
                 var text = key.action
-                if (mode == KbMode.ALPHA && text.length == 1 && text[0].isLetter() && shiftState > 0) {
-                    text = text.uppercase()
-                    if (shiftState == 1) shiftState = 0
+                if (mode == KbMode.ALPHA && key.isLetter && shiftState > 0) {
+                    text = key.upperLabel
+                    if (shiftState == 1) { shiftState = 0; invalidate() }
                 }
                 l.onText(text)
-                invalidate()
             }
         }
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        val x = event.x; val y = event.y
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                if (y < barH) { barTap(x); return true }
-                val p = findKey(x, y) ?: return true
-                pressed = p
-                invalidate()
-                if (p.key.action == "DEL") {
-                    fireKey(p.key)
-                    repeatRunnable = object : Runnable {
-                        override fun run() {
-                            listener?.onBackspace()
-                            handler.postDelayed(this, 55)
-                        }
-                    }
-                    handler.postDelayed(repeatRunnable!!, 400)
-                } else if (p.key.alternates.isNotEmpty()) {
-                    longPressRunnable = Runnable {
-                        val alts = p.key.alternates
-                        val pw = minOf(width / alts.size.toFloat(), 52f * density)
-                        var startX = (p.rect.centerX() - pw * alts.size / 2)
-                            .coerceIn(gap, width - pw * alts.size - gap)
-                        val top = (p.rect.top - rowH - gap).coerceAtLeast(barH)
-                        altPopup = alts.map { a ->
-                            val r = RectF(startX, top, startX + pw - gap, top + rowH)
-                            startX += pw
-                            Placed(Key(a, a), r)
-                        }
-                        altSelected = alts.size / 2
-                        invalidate()
-                    }
-                    handler.postDelayed(longPressRunnable!!, 380)
+    private fun handleDown(pointerId: Int, x: Float, y: Float) {
+        if (y < barH) {
+            if (mode == KbMode.EMOJI) {
+                val tabs = EmojiData.categoryIcons.size + 1
+                val idx = (x / (width / tabs.toFloat())).toInt().coerceIn(0, tabs - 1)
+                if (idx != emojiCategory) {
+                    emojiCategory = idx
+                    emojiScrollY = 0f
+                    invalidate()
                 }
-                return true
+            } else if (suggestions.isNotEmpty() && composingPreview.isEmpty()) {
+                val idx = (x / (width / 3f)).toInt()
+                if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
+            }
+            return
+        }
+        if (mode == KbMode.EMOJI && y < emojiGridBottom()) {
+            emojiTouchStartY = y; emojiLastY = y; emojiMoved = 0f
+            val col = (x / emojiCellW()).toInt().coerceIn(0, 7)
+            val row = ((y - emojiGridTop() + emojiScrollY) / emojiCellH()).toInt()
+            val idx = row * 8 + col
+            emojiPressedIndex = if (idx in currentEmojis().indices) idx else -1
+            invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+            return
+        }
+        val p = findKey(x, y) ?: return
+        pointerKeys[pointerId] = p
+        pressedKeys.add(p)
+        invalidateRect(p.rect)
+        // fire immediately on touch-down: zero perceived typing lag
+        fireKey(p.key)
+        if (p.key.action == "DEL") {
+            repeatRunnable = object : Runnable {
+                override fun run() {
+                    listener?.onBackspace(true)
+                    handler.postDelayed(this, 50)
+                }
+            }
+            handler.postDelayed(repeatRunnable!!, 380)
+        } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
+            altPointerId = pointerId
+            longPressRunnable = Runnable {
+                val alts = p.key.alternates
+                val pw = minOf(width / alts.size.toFloat(), 52f * density)
+                var startX = (p.rect.centerX() - pw * alts.size / 2)
+                    .coerceIn(gapH, width - pw * alts.size - gapH)
+                val top = (p.rect.top - rowH - gapV).coerceAtLeast(barH)
+                altPopup = alts.map { a ->
+                    val r = RectF(startX, top, startX + pw - gapH, top + rowH)
+                    startX += pw
+                    Placed(Key(a, a), r)
+                }
+                altSelected = alts.size / 2
+                invalidate()
+            }
+            handler.postDelayed(longPressRunnable!!, 350)
+        }
+    }
+
+    private fun handleUp(pointerId: Int, x: Float, y: Float, cancelled: Boolean) {
+        if (pointerId == altPointerId) {
+            longPressRunnable?.let { handler.removeCallbacks(it) }
+            if (!cancelled && altPopup.isNotEmpty() && altSelected >= 0) {
+                listener?.onAlternate(altPopup[altSelected].key.action)
+            }
+            if (altPopup.isNotEmpty()) { altPopup = emptyList(); altSelected = -1; invalidate() }
+            altPointerId = -1
+        }
+        val p = pointerKeys.remove(pointerId)
+        if (p != null) {
+            if (p.key.action == "DEL") repeatRunnable?.let { handler.removeCallbacks(it) }
+            pressedKeys.remove(p)
+            invalidateRect(p.rect)
+        }
+        if (mode == KbMode.EMOJI && emojiPressedIndex >= 0) {
+            if (!cancelled && emojiMoved < 12f * density) {
+                val list = currentEmojis()
+                if (emojiPressedIndex in list.indices) pickEmoji(list[emojiPressedIndex])
+            }
+            emojiPressedIndex = -1
+            invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = event.actionIndex
+                handleDown(event.getPointerId(i), event.getX(i), event.getY(i))
             }
             MotionEvent.ACTION_MOVE -> {
                 if (altPopup.isNotEmpty()) {
-                    val idx = altPopup.indexOfFirst { x >= it.rect.left - gap && x <= it.rect.right + gap }
-                    if (idx >= 0 && idx != altSelected) { altSelected = idx; invalidate() }
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                longPressRunnable?.let { handler.removeCallbacks(it) }
-                repeatRunnable?.let { handler.removeCallbacks(it) }
-                val p = pressed
-                pressed = null
-                if (event.actionMasked == MotionEvent.ACTION_UP && p != null) {
-                    if (altPopup.isNotEmpty() && altSelected >= 0) {
-                        listener?.onText(altPopup[altSelected].key.action)
-                    } else if (p.key.action != "DEL") {
-                        fireKey(p.key)
+                    val i = event.findPointerIndex(altPointerId)
+                    if (i >= 0) {
+                        val x = event.getX(i)
+                        val idx = altPopup.indexOfFirst { x >= it.rect.left - gapH && x <= it.rect.right + gapH }
+                        if (idx >= 0 && idx != altSelected) { altSelected = idx; invalidate() }
+                    }
+                } else if (mode == KbMode.EMOJI && emojiPressedIndex >= 0) {
+                    val y = event.y
+                    val dy = emojiLastY - y
+                    emojiMoved += kotlin.math.abs(y - emojiTouchStartY)
+                    emojiLastY = y
+                    if (emojiMoved > 8f * density) {
+                        emojiScrollY = (emojiScrollY + dy).coerceIn(0f, maxEmojiScroll())
+                        invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
                     }
                 }
-                altPopup = emptyList(); altSelected = -1
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val i = event.actionIndex
+                handleUp(event.getPointerId(i), event.getX(i), event.getY(i), false)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                longPressRunnable?.let { handler.removeCallbacks(it) }
+                repeatRunnable?.let { handler.removeCallbacks(it) }
+                altPopup = emptyList(); altSelected = -1; altPointerId = -1
+                pointerKeys.clear(); pressedKeys.clear(); emojiPressedIndex = -1
                 invalidate()
-                return true
             }
         }
-        return super.onTouchEvent(event)
+        return true
     }
 
     override fun onDetachedFromWindow() {

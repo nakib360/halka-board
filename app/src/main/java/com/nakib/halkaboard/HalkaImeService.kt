@@ -12,6 +12,8 @@ import android.view.inputmethod.EditorInfo
  * HalkaBoard IME service. Thin Kotlin layer over the Rust core.
  * Bangla mode: roman keystrokes accumulate as composing text and are
  * transliterated live by Rust (Avro-style); space/punctuation commits.
+ * Hot path is allocation-light: cached suggestions, cached vibration
+ * effect, no I/O or logging per keystroke.
  */
 class HalkaImeService : InputMethodService(), KeyListener {
 
@@ -20,18 +22,25 @@ class HalkaImeService : InputMethodService(), KeyListener {
     private val composing = StringBuilder() // roman letters in Bangla mode
     private val currentWord = StringBuilder() // english word for suggestions
     private var vibrator: Vibrator? = null
+    private var buzzEffect: VibrationEffect? = null
+
+    // suggestion cache: avoid JNI call when prefix unchanged
+    private var lastSuggestPrefix: String? = null
+    private var lastSuggestions: List<String> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
         vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-        // warm up Rust core
-        RustCore.transliterateSafe("ami")
+        if (Build.VERSION.SDK_INT >= 26) {
+            buzzEffect = VibrationEffect.createOneShot(8, VibrationEffect.DEFAULT_AMPLITUDE)
+        }
+        RustCore.transliterateSafe("ami") // warm up Rust core
     }
 
     override fun onCreateInputView(): View {
         val view = KeyboardView(this)
         view.listener = this
-        view.banglaMode = banglaMode
+        if (banglaMode) view.setBanglaMode(true)
         keyboardView = view
         return view
     }
@@ -40,8 +49,25 @@ class HalkaImeService : InputMethodService(), KeyListener {
         super.onStartInputView(info, restarting)
         composing.clear()
         currentWord.clear()
+        lastSuggestPrefix = null
         keyboardView?.setSuggestions(emptyList())
         keyboardView?.setComposingPreview("")
+        // adaptive enter key: Search/Go/Send/Done/Next/Enter per editor
+        val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
+        val noEnterAction = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
+        keyboardView?.setEnterAction(if (noEnterAction) EditorInfo.IME_ACTION_NONE else action)
+        // seed current word from text before cursor so suggestions work mid-word
+        if (!banglaMode) {
+            val before = currentInputConnection?.getTextBeforeCursor(32, 0)
+            if (!before.isNullOrEmpty()) {
+                var i = before.length
+                while (i > 0 && before[i - 1].isLetter()) i--
+                if (i < before.length) {
+                    currentWord.append(before.subSequence(i, before.length).toString().lowercase())
+                    updateSuggestions()
+                }
+            }
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -51,11 +77,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     private fun buzz() {
         try {
-            if (Build.VERSION.SDK_INT >= 26) {
-                vibrator?.vibrate(VibrationEffect.createOneShot(12, VibrationEffect.DEFAULT_AMPLITUDE))
-            } else {
-                @Suppress("DEPRECATION") vibrator?.vibrate(12)
-            }
+            val v = vibrator ?: return
+            val e = buzzEffect
+            if (e != null) v.vibrate(e)
+            else @Suppress("DEPRECATION") v.vibrate(8)
         } catch (_: Exception) { /* vibration is optional */ }
     }
 
@@ -86,7 +111,18 @@ class HalkaImeService : InputMethodService(), KeyListener {
             keyboardView?.setSuggestions(emptyList())
             return
         }
-        keyboardView?.setSuggestions(RustCore.suggestSafe(currentWord.toString()))
+        val prefix = currentWord.toString()
+        if (prefix == lastSuggestPrefix) {
+            keyboardView?.setSuggestions(lastSuggestions)
+            return
+        }
+        val found = RustCore.suggestSafe(prefix)
+        // Gboard-style: the exact typed word first, then completions
+        val result = if (found.firstOrNull() == prefix) found
+            else (listOf(prefix) + found.filter { it != prefix }).take(3)
+        lastSuggestPrefix = prefix
+        lastSuggestions = result
+        keyboardView?.setSuggestions(result)
     }
 
     // ---------- KeyListener ----------
@@ -98,7 +134,6 @@ class HalkaImeService : InputMethodService(), KeyListener {
             updateComposing()
             return
         }
-        // punctuation commits composing first
         commitComposing()
         ic.commitText(text, 1)
         if (!banglaMode) {
@@ -107,6 +142,23 @@ class HalkaImeService : InputMethodService(), KeyListener {
             } else {
                 currentWord.clear()
             }
+            updateSuggestions()
+        }
+    }
+
+    override fun onAlternate(text: String) {
+        // base letter already committed on touch-down; replace it
+        val ic = currentInputConnection ?: return
+        if (banglaMode && composing.isNotEmpty()) {
+            composing.deleteCharAt(composing.length - 1)
+            commitComposing()
+            ic.commitText(text, 1)
+            return
+        }
+        ic.deleteSurroundingText(1, 0)
+        ic.commitText(text, 1)
+        if (currentWord.isNotEmpty()) {
+            currentWord.deleteCharAt(currentWord.length - 1)
             updateSuggestions()
         }
     }
@@ -124,28 +176,37 @@ class HalkaImeService : InputMethodService(), KeyListener {
         buzz()
         commitComposing()
         currentWord.clear()
+        keyboardView?.setSuggestions(emptyList())
         val ic = currentInputConnection ?: return
-        val action = currentInputEditorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: 0
-        if (action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+        val options = currentInputEditorInfo?.imeOptions ?: 0
+        val action = options and EditorInfo.IME_MASK_ACTION
+        val noEnterAction = options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
+        if (!noEnterAction && action != EditorInfo.IME_ACTION_NONE &&
+            action != EditorInfo.IME_ACTION_UNSPECIFIED) {
             ic.performEditorAction(action)
         } else {
             ic.commitText("\n", 1)
         }
     }
 
-    override fun onBackspace() {
+    override fun onBackspace(repeat: Boolean) {
+        if (!repeat) buzz()
         val ic = currentInputConnection ?: return
         if (composing.isNotEmpty()) {
             composing.deleteCharAt(composing.length - 1)
             updateComposing()
             return
         }
-        val selected = ic.getSelectedText(0)
-        if (!selected.isNullOrEmpty()) {
-            ic.commitText("", 1)
-        } else {
-            ic.deleteSurroundingText(1, 0)
+        if (!repeat) {
+            val selected = ic.getSelectedText(0)
+            if (!selected.isNullOrEmpty()) {
+                ic.commitText("", 1)
+                currentWord.clear()
+                keyboardView?.setSuggestions(emptyList())
+                return
+            }
         }
+        ic.deleteSurroundingText(1, 0)
         if (currentWord.isNotEmpty()) {
             currentWord.deleteCharAt(currentWord.length - 1)
             updateSuggestions()
@@ -155,7 +216,6 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onSuggestion(word: String) {
         buzz()
         val ic = currentInputConnection ?: return
-        // replace the partial word being typed
         if (currentWord.isNotEmpty()) ic.deleteSurroundingText(currentWord.length, 0)
         ic.commitText("$word ", 1)
         currentWord.clear()
@@ -167,12 +227,11 @@ class HalkaImeService : InputMethodService(), KeyListener {
         commitComposing()
         banglaMode = !banglaMode
         currentWord.clear()
+        lastSuggestPrefix = null
         keyboardView?.let {
             it.setBanglaMode(banglaMode)
             it.setSuggestions(emptyList())
             it.setComposingPreview("")
-            it.invalidate()
         }
     }
-
 }
