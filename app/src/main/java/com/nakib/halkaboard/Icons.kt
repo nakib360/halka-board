@@ -4,12 +4,25 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Production-style vector icons (Material icon language) drawn directly on
- * Canvas — no emoji font, no image assets. Each icon is defined once in a
- * 24x24 unit box (-12..12) and scaled at draw time, so the hot draw path
- * allocates nothing.
+ * Minimal outline icons using the exact geometry of Lucide icons
+ * (https://lucide.dev, lucide-static v1.94.0, ISC License —
+ * Copyright (c) Lucide Contributors). Path data below is copied verbatim
+ * from the official Lucide SVGs (24x24 viewBox, fill none, round caps/joins).
+ *
+ * Stroke weight: 1.75 units on the 24 grid (slightly thinner than the
+ * Lucide default of 2, per user request for a minimal look). At draw time
+ * the canvas is scaled by size/24, so the on-screen stroke is exactly
+ * 1.75/24 * sizePx — never multiplied twice, never filled, no shadow.
  */
 enum class KbIcon {
     EMOJI, SHIFT, BACKSPACE, ENTER, SEARCH, SEND, DONE, NEXT, PREV, GLOBE,
@@ -17,190 +30,191 @@ enum class KbIcon {
 }
 
 object Icons {
+    private const val STROKE_UNITS = 1.75f
+
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
+        strokeWidth = STROKE_UNITS
     }
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val arcRect = RectF()
 
-    private fun path(block: Path.() -> Unit): Path = Path().apply(block)
+    // Official Lucide path data ("p:<svg path>") and circles ("c:cx cy r").
+    private val DATA: Map<KbIcon, Array<String>> = mapOf(
+        KbIcon.EMOJI to arrayOf("p:M15 10V9", "p:M16.472 15a6 6 0 0 1-8.943 0", "p:M9 10V9", "c:12 12 10"), // lucide:smile
+        KbIcon.SHIFT to arrayOf("p:M9 19a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1v-6a1 1 0 0 1 1-1h3.293a.707.707 0 0 0 .5-1.207l-7.086-7.086a1 1 0 0 0-1.414 0l-7.086 7.086a.707.707 0 0 0 .5 1.207H8a1 1 0 0 1 1 1z"), // lucide:arrow-big-up
+        KbIcon.BACKSPACE to arrayOf("p:M10 5a2 2 0 0 0-1.344.519l-6.328 5.74a1 1 0 0 0 0 1.481l6.328 5.741A2 2 0 0 0 10 19h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2z", "p:m12 9 6 6", "p:m18 9-6 6"), // lucide:delete
+        KbIcon.ENTER to arrayOf("p:M20 4v7a4 4 0 0 1-4 4H4", "p:m9 10-5 5 5 5"), // lucide:corner-down-left
+        KbIcon.SEARCH to arrayOf("p:m21 21-4.34-4.34", "c:11 11 8"), // lucide:search
+        KbIcon.SEND to arrayOf("p:M22 12H6", "p:M3.1 5.43a1 1 0 0 1 1.28-1.35l17 7a1 1 0 0 1 0 1.84l-17 7a1 1 0 0 1-1.28-1.35l2.5-5.28a3 3 0 0 0 0-2.58z"), // lucide:send-horizontal
+        KbIcon.DONE to arrayOf("p:M20 6 9 17l-5-5"), // lucide:check
+        KbIcon.NEXT to arrayOf("p:m9 18 6-6-6-6"), // lucide:chevron-right
+        KbIcon.PREV to arrayOf("p:m15 18-6-6 6-6"), // lucide:chevron-left
+        KbIcon.GLOBE to arrayOf("p:M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20", "p:M2 12h20", "c:12 12 10"), // lucide:globe
+        KbIcon.RECENT to arrayOf("p:M12 6v6l4 2", "c:12 12 10"), // lucide:clock
+        KbIcon.PERSON to arrayOf("p:M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2", "c:12 7 4"), // lucide:user
+        KbIcon.PAW to arrayOf("p:M9 10a5 5 0 0 1 5 5v3.5a3.5 3.5 0 0 1-6.84 1.045q-.64-2.065-2.7-2.705A3.5 3.5 0 0 1 5.5 10Z", "c:11 4 2", "c:18 8 2", "c:20 16 2"), // lucide:paw-print
+        KbIcon.FOOD to arrayOf("p:M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2", "p:M7 2v20", "p:M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2zm0 0v7"), // lucide:utensils
+        KbIcon.FLIGHT to arrayOf("p:M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2"), // lucide:plane
+        KbIcon.SPORTS to arrayOf("p:M10 14.66V17a1 1 0 0 1-1 1 2 2 0 0 0-2 2v2", "p:M14 14.66V17a1 1 0 0 0 1 1 2 2 0 0 1 2 2v2", "p:M17.916 10H19.5A2.5 2.5 0 0 0 22 7.5V5a1 1 0 0 0-1-1h-3", "p:M4 22h16", "p:M6 9a6 6 0 0 0 12 0V3a1 1 0 0 0-1-1H7a1 1 0 0 0-1 1z", "p:M6.084 10H4.5A2.5 2.5 0 0 1 2 7.5V5a1 1 0 0 1 1-1h3"), // lucide:trophy
+        KbIcon.OBJECTS to arrayOf("p:M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5", "p:M9 18h6", "p:M10 22h4"), // lucide:lightbulb
+        KbIcon.SYMBOLS to arrayOf("p:M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5"), // lucide:heart
+        KbIcon.FLAG to arrayOf("p:M4 22V4a1 1 0 0 1 .4-.8A6 6 0 0 1 8 2c3 0 5 2 7.333 2q2 0 3.067-.8A1 1 0 0 1 20 4v10a1 1 0 0 1-.4.8A6 6 0 0 1 16 16c-3 0-5-2-8-2a6 6 0 0 0-4 1.528"), // lucide:flag
+    )
 
-    // ---- precomputed unit paths (24x24 box) ----
-    private val shiftPath = path {
-        moveTo(0f, -10f); lineTo(8f, -1.5f); lineTo(4.2f, -1.5f); lineTo(4.2f, 9f)
-        lineTo(-4.2f, 9f); lineTo(-4.2f, -1.5f); lineTo(-8f, -1.5f); close()
-    }
-    private val backspacePath = path {
-        moveTo(-3.5f, -7.5f); lineTo(10f, -7.5f); lineTo(10f, 7.5f); lineTo(-3.5f, 7.5f)
-        lineTo(-11f, 0f); close()
-    }
-    private val enterPath = path {
-        moveTo(9f, -8f); lineTo(9f, 2.5f); lineTo(-6.5f, 2.5f)
-    }
-    private val enterHead = path {
-        moveTo(-2.5f, -1.5f); lineTo(-6.5f, 2.5f); lineTo(-2.5f, 6.5f)
-    }
-    private val sendPath = path {
-        moveTo(-10.5f, 0.5f); lineTo(10.5f, -9.5f); lineTo(3.5f, 10.5f); lineTo(-0.5f, 3.5f); close()
-    }
-    private val donePath = path {
-        moveTo(-8.5f, 0.5f); lineTo(-2.5f, 6.5f); lineTo(9f, -6.5f)
-    }
-    private val nextPath = path {
-        moveTo(-9f, 0f); lineTo(7f, 0f)
-        moveTo(2.5f, -5.5f); lineTo(8.5f, 0f); lineTo(2.5f, 5.5f)
-    }
-    private val prevPath = path {
-        moveTo(9f, 0f); lineTo(-7f, 0f)
-        moveTo(-2.5f, -5.5f); lineTo(-8.5f, 0f); lineTo(-2.5f, 5.5f)
-    }
-    private val heartPath = path {
-        moveTo(0f, 8.5f)
-        cubicTo(-11f, 1f, -9.5f, -8f, -4.8f, -8f)
-        cubicTo(-1.8f, -8f, 0f, -5.8f, 0f, -4.2f)
-        cubicTo(0f, -5.8f, 1.8f, -8f, 4.8f, -8f)
-        cubicTo(9.5f, -8f, 11f, 1f, 0f, 8.5f)
-        close()
-    }
-    private val flagPath = path {
-        moveTo(-7f, -10f); lineTo(-7f, 10f)
-        moveTo(-7f, -9.5f)
-        cubicTo(-2f, -11.5f, 2f, -7.5f, 8.5f, -9.5f)
-        lineTo(8.5f, 0.5f)
-        cubicTo(2f, 2.5f, -2f, -1.5f, -7f, 0.5f)
-    }
-    private val bulbPath = path {
-        // bulb outline as arc + neck, drawn with lines/arcs in draw()
-        moveTo(-3.5f, 4.5f); lineTo(3.5f, 4.5f)
-        moveTo(-3f, 7.5f); lineTo(3f, 7.5f)
-        moveTo(-2f, 10.5f); lineTo(2f, 10.5f)
-    }
-    private val personShoulders = path {
-        moveTo(-8.5f, 9.5f)
-        cubicTo(-8.5f, 3.5f, -4.5f, 1.5f, 0f, 1.5f)
-        cubicTo(4.5f, 1.5f, 8.5f, 3.5f, 8.5f, 9.5f)
-    }
-    private val flightPath = path {
-        // simplified paper-plane / flight silhouette
-        moveTo(0f, -10.5f)
-        cubicTo(1.8f, -10.5f, 2.6f, -8.8f, 2.6f, -6.5f)
-        lineTo(2.6f, -2f); lineTo(10f, 2.5f); lineTo(10f, 5.5f); lineTo(2.6f, 3.2f)
-        lineTo(2.6f, 7f); lineTo(5f, 9f); lineTo(5f, 11f); lineTo(0f, 9.8f)
-        lineTo(-5f, 11f); lineTo(-5f, 9f); lineTo(-2.6f, 7f); lineTo(-2.6f, 3.2f)
-        lineTo(-10f, 5.5f); lineTo(-10f, 2.5f); lineTo(-2.6f, -2f); lineTo(-2.6f, -6.5f)
-        cubicTo(-2.6f, -8.8f, -1.8f, -10.5f, 0f, -10.5f)
-        close()
-    }
-    private val forkPath = path {
-        moveTo(-7.5f, -10f); lineTo(-7.5f, -4f)
-        moveTo(-4.5f, -10f); lineTo(-4.5f, -4f)
-        moveTo(-7.5f, -4f); cubicTo(-7.5f, -1f, -4.5f, -1f, -4.5f, -4f)
-        moveTo(-6f, -1.2f); lineTo(-6f, 10f)
-    }
-    private val ballPentagon: Path
-    private val ballSpokes: Path
-    init {
-        val pent = Path(); val spokes = Path()
-        for (i in 0 until 5) {
-            val a = Math.toRadians(-90.0 + i * 72.0)
-            val x = (3.6 * Math.cos(a)).toFloat()
-            val y = (3.6 * Math.sin(a)).toFloat()
-            if (i == 0) pent.moveTo(x, y) else pent.lineTo(x, y)
-            spokes.moveTo(x, y); spokes.lineTo(x * 2.45f, y * 2.45f)
+    private val paths: Map<KbIcon, Path> by lazy {
+        DATA.mapValues { (_, parts) ->
+            val path = Path()
+            for (part in parts) {
+                if (part.startsWith("c:")) {
+                    val n = part.substring(2).split(" ").map { it.toFloat() }
+                    path.addCircle(n[0], n[1], n[2], Path.Direction.CW)
+                } else {
+                    SvgPath.parseInto(path, part.substring(2))
+                }
+            }
+            path
         }
-        pent.close()
-        ballPentagon = pent; ballSpokes = spokes
-    }
-    private val knifePath = path {
-        moveTo(6.5f, -10f)
-        cubicTo(9.5f, -6f, 9.5f, -1f, 6.5f, 1.5f)
-        lineTo(6.5f, 10f)
     }
 
     /**
-     * Draw [icon] centred at (cx, cy); [size] is the full icon box in px.
-     * [filled] renders solid (active shift / send / paw).
+     * Draw [icon] centred at (cx, cy); [size] is the full 24-unit icon box
+     * in px. Outline only — [filled] is accepted for API compatibility but
+     * intentionally ignored: active states change colour, never weight.
      */
     fun draw(canvas: Canvas, icon: KbIcon, cx: Float, cy: Float, size: Float,
              color: Int, filled: Boolean = false) {
-        val s = size / 24f
         stroke.color = color
-        stroke.strokeWidth = 1.45f * s // normal Material weight, not bold
-        fill.color = color
         canvas.save()
-        canvas.translate(cx, cy)
+        canvas.translate(cx - size / 2f, cy - size / 2f)
+        val s = size / 24f
         canvas.scale(s, s)
-        when (icon) {
-            KbIcon.EMOJI -> {
-                canvas.drawCircle(0f, 0f, 9.2f, stroke)
-                canvas.drawCircle(-3.4f, -2.6f, 1.05f, fill)
-                canvas.drawCircle(3.4f, -2.6f, 1.05f, fill)
-                arcRect.set(-5.2f, -3.4f, 5.2f, 6.4f)
-                canvas.drawArc(arcRect, 25f, 130f, false, stroke)
-            }
-            KbIcon.SHIFT -> canvas.drawPath(shiftPath, if (filled) fill else stroke)
-            KbIcon.BACKSPACE -> {
-                canvas.drawPath(backspacePath, stroke)
-                canvas.drawLine(0.5f, -3.2f, 6.5f, 3.2f, stroke)
-                canvas.drawLine(6.5f, -3.2f, 0.5f, 3.2f, stroke)
-            }
-            KbIcon.ENTER -> {
-                canvas.drawPath(enterPath, stroke)
-                canvas.drawPath(enterHead, stroke)
-            }
-            KbIcon.SEARCH -> {
-                canvas.drawCircle(-3f, -3f, 6.2f, stroke)
-                canvas.drawLine(1.8f, 1.8f, 8.5f, 8.5f, stroke)
-            }
-            KbIcon.SEND -> canvas.drawPath(sendPath, fill)
-            KbIcon.DONE -> canvas.drawPath(donePath, stroke)
-            KbIcon.NEXT -> canvas.drawPath(nextPath, stroke)
-            KbIcon.PREV -> canvas.drawPath(prevPath, stroke)
-            KbIcon.GLOBE -> {
-                canvas.drawCircle(0f, 0f, 9.2f, stroke)
-                arcRect.set(-4.2f, -9.2f, 4.2f, 9.2f)
-                canvas.drawOval(arcRect, stroke)
-                canvas.drawLine(-9.2f, 0f, 9.2f, 0f, stroke)
-            }
-            KbIcon.RECENT -> {
-                canvas.drawCircle(0f, 0f, 9.2f, stroke)
-                canvas.drawLine(0f, -5.5f, 0f, 0f, stroke)
-                canvas.drawLine(0f, 0f, 4.2f, 2.4f, stroke)
-            }
-            KbIcon.PERSON -> {
-                canvas.drawCircle(0f, -4.6f, 4.1f, stroke)
-                canvas.drawPath(personShoulders, stroke)
-            }
-            KbIcon.PAW -> {
-                arcRect.set(-5.6f, 0.5f, 5.6f, 9.8f)
-                canvas.drawOval(arcRect, fill)
-                canvas.drawCircle(-7.6f, -1.6f, 2.5f, fill)
-                canvas.drawCircle(-2.8f, -5.4f, 2.7f, fill)
-                canvas.drawCircle(2.8f, -5.4f, 2.7f, fill)
-                canvas.drawCircle(7.6f, -1.6f, 2.5f, fill)
-            }
-            KbIcon.FOOD -> {
-                canvas.drawPath(forkPath, stroke)
-                canvas.drawPath(knifePath, stroke)
-            }
-            KbIcon.FLIGHT -> canvas.drawPath(flightPath, fill)
-            KbIcon.SPORTS -> {
-                canvas.drawCircle(0f, 0f, 9.2f, stroke)
-                canvas.drawPath(ballPentagon, stroke)
-                canvas.drawPath(ballSpokes, stroke)
-            }
-            KbIcon.OBJECTS -> {
-                arcRect.set(-6.4f, -10.5f, 6.4f, 2.8f)
-                canvas.drawArc(arcRect, 130f, 280f, false, stroke)
-                canvas.drawLine(-3.5f, 1.8f, -3.5f, 4.5f, stroke)
-                canvas.drawLine(3.5f, 1.8f, 3.5f, 4.5f, stroke)
-                canvas.drawPath(bulbPath, stroke)
-            }
-            KbIcon.SYMBOLS -> canvas.drawPath(heartPath, stroke)
-            KbIcon.FLAG -> canvas.drawPath(flagPath, stroke)
-        }
+        canvas.drawPath(paths.getValue(icon), stroke)
         canvas.restore()
+    }
+}
+
+/** Tiny SVG path parser: M L H V C S Q T A Z, absolute and relative. */
+private object SvgPath {
+    private val TOKEN = Regex("""[MmLlHhVvCcSsQqTtAaZz]|[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?""")
+
+    fun parseInto(path: Path, d: String) {
+        val tokens = TOKEN.findAll(d).map { it.value }.toList()
+        var i = 0
+        var cmd = ' '
+        var x = 0f; var y = 0f
+        var startX = 0f; var startY = 0f
+        var prevCx = 0f; var prevCy = 0f
+        var prevCmd = ' '
+        fun hasNum() = i < tokens.size && tokens[i][0].let { it.isDigit() || it == '-' || it == '+' || it == '.' }
+        fun num(): Float = tokens[i++].toFloat()
+        while (i < tokens.size) {
+            if (tokens[i][0].isLetter()) { cmd = tokens[i++][0] }
+            val rel = cmd.isLowerCase()
+            when (cmd.uppercaseChar()) {
+                'M' -> {
+                    var first = true
+                    while (hasNum()) {
+                        var nx = num(); var ny = num()
+                        if (rel) { nx += x; ny += y }
+                        if (first) { path.moveTo(nx, ny); startX = nx; startY = ny; first = false }
+                        else path.lineTo(nx, ny)
+                        x = nx; y = ny
+                    }
+                }
+                'L' -> while (hasNum()) {
+                    var nx = num(); var ny = num()
+                    if (rel) { nx += x; ny += y }
+                    path.lineTo(nx, ny); x = nx; y = ny
+                }
+                'H' -> while (hasNum()) {
+                    var nx = num(); if (rel) nx += x
+                    path.lineTo(nx, y); x = nx
+                }
+                'V' -> while (hasNum()) {
+                    var ny = num(); if (rel) ny += y
+                    path.lineTo(x, ny); y = ny
+                }
+                'C' -> while (hasNum()) {
+                    var x1 = num(); var y1 = num(); var x2 = num(); var y2 = num()
+                    var nx = num(); var ny = num()
+                    if (rel) { x1 += x; y1 += y; x2 += x; y2 += y; nx += x; ny += y }
+                    path.cubicTo(x1, y1, x2, y2, nx, ny)
+                    prevCx = x2; prevCy = y2; x = nx; y = ny
+                }
+                'S' -> while (hasNum()) {
+                    var x2 = num(); var y2 = num(); var nx = num(); var ny = num()
+                    if (rel) { x2 += x; y2 += y; nx += x; ny += y }
+                    val x1 = if (prevCmd in "CcSs") 2 * x - prevCx else x
+                    val y1 = if (prevCmd in "CcSs") 2 * y - prevCy else y
+                    path.cubicTo(x1, y1, x2, y2, nx, ny)
+                    prevCx = x2; prevCy = y2; x = nx; y = ny
+                }
+                'Q' -> while (hasNum()) {
+                    var x1 = num(); var y1 = num(); var nx = num(); var ny = num()
+                    if (rel) { x1 += x; y1 += y; nx += x; ny += y }
+                    path.quadTo(x1, y1, nx, ny)
+                    prevCx = x1; prevCy = y1; x = nx; y = ny
+                }
+                'T' -> while (hasNum()) {
+                    var nx = num(); var ny = num()
+                    if (rel) { nx += x; ny += y }
+                    val x1 = if (prevCmd in "QqTt") 2 * x - prevCx else x
+                    val y1 = if (prevCmd in "QqTt") 2 * y - prevCy else y
+                    path.quadTo(x1, y1, nx, ny)
+                    prevCx = x1; prevCy = y1; x = nx; y = ny
+                }
+                'A' -> while (hasNum()) {
+                    val rx = num(); val ry = num(); val rot = num()
+                    val large = num() != 0f; val sweep = num() != 0f
+                    var nx = num(); var ny = num()
+                    if (rel) { nx += x; ny += y }
+                    arcTo(path, x, y, rx, ry, rot, large, sweep, nx, ny)
+                    x = nx; y = ny
+                }
+                'Z' -> { path.close(); x = startX; y = startY }
+            }
+            prevCmd = cmd
+        }
+    }
+
+    /** SVG elliptical arc (endpoint form) -> Android arcTo. */
+    private fun arcTo(path: Path, x1: Float, y1: Float, rxIn: Float, ryIn: Float,
+                      rotDeg: Float, large: Boolean, sweep: Boolean, x2: Float, y2: Float) {
+        var rx = abs(rxIn); var ry = abs(ryIn)
+        if (rx == 0f || ry == 0f || (x1 == x2 && y1 == y2)) { path.lineTo(x2, y2); return }
+        val phi = Math.toRadians(rotDeg.toDouble())
+        val cosPhi = cos(phi); val sinPhi = sin(phi)
+        val dx = (x1 - x2) / 2.0; val dy = (y1 - y2) / 2.0
+        val x1p = cosPhi * dx + sinPhi * dy
+        val y1p = -sinPhi * dx + cosPhi * dy
+        val lambda = x1p * x1p / (rx * rx) + y1p * y1p / (ry * ry)
+        if (lambda > 1) { val f = sqrt(lambda); rx = (rx * f).toFloat(); ry = (ry * f).toFloat() }
+        val num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p
+        val den = rx * rx * y1p * y1p + ry * ry * x1p * x1p
+        var co = sqrt(max(0.0, num / den))
+        if (large == sweep) co = -co
+        val cxp = co * rx * y1p / ry
+        val cyp = -co * ry * x1p / rx
+        val cx = cosPhi * cxp - sinPhi * cyp + (x1 + x2) / 2.0
+        val cy = sinPhi * cxp + cosPhi * cyp + (y1 + y2) / 2.0
+        fun angle(ux: Double, uy: Double, vx: Double, vy: Double): Double {
+            val dot = (ux * vx + uy * vy) / sqrt((ux * ux + uy * uy) * (vx * vx + vy * vy))
+            var a = acos(dot.coerceIn(-1.0, 1.0))
+            if (ux * vy - uy * vx < 0) a = -a
+            return a
+        }
+        val ux = (x1p - cxp) / rx; val uy = (y1p - cyp) / ry
+        val vx = (-x1p - cxp) / rx; val vy = (-y1p - cyp) / ry
+        val startAngle = angle(1.0, 0.0, ux, uy)
+        var sweepAngle = angle(ux, uy, vx, vy)
+        if (!sweep && sweepAngle > 0) sweepAngle -= 2 * PI
+        if (sweep && sweepAngle < 0) sweepAngle += 2 * PI
+        // Approximate rotated ellipse with axis-aligned arc when rot != 0:
+        // Lucide icons here use rot=0, so this is exact for our data.
+        val rect = RectF((cx - rx).toFloat(), (cy - ry).toFloat(),
+                         (cx + rx).toFloat(), (cy + ry).toFloat())
+        path.arcTo(rect, Math.toDegrees(startAngle).toFloat(),
+                   Math.toDegrees(sweepAngle).toFloat(), false)
     }
 }
