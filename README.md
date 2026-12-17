@@ -18,6 +18,11 @@ is a fraction of mainstream keyboards. APK is ~1.2 MB.
   Capitals carry meaning (Shift+T = ট, Th = ঠ, S = শ, Sh = ষ, R = ড়);
   `ng` = ং, `:` = ঃ, `^` = ঁ, `.` = ।, digits become ০-৯.
   Live composing preview in the suggestion bar; space commits.
+  The engine is a faithful Rust port of jsAvroPhonetic (OmicronLab,
+  MPL-1.1; see THIRD_PARTY_LICENSES.md) — all 289 patterns with their
+  contextual rules, differential-tested against the reference over a
+  2,607-case corpus (`tools/avro-diff.sh`); only intentional
+  common-word overrides differ (acho → আছো, dhaka → ঢাকা).
 - Suggestion bar — slim bar, typed word in the middle with suggestions
   on both sides; Gboard-style key-press preview bubble; adaptive enter
   key (Search/Go/Send/Done/Next); smooth accelerating backspace
