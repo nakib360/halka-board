@@ -16,10 +16,15 @@ is a fraction of mainstream keyboards. APK is ~1.2 MB.
   `ami` → আমি, `kemon acho` → কেমন আছো, `bangla` → বাংলা.
   Live composing preview in the suggestion bar; space commits.
 - Suggestion bar — top-3 English word suggestions from the first letter; adaptive enter key (Search/Go/Send/Done/Next)
-- Emoji panel — 1,849 emojis in 9 Gboard-style categories + Recent, scrollable grid, system font
+- Emoji panel — all 3,773 fully-qualified Emoji 15.1 emojis: 2,018 in
+  9 Gboard-style categories + Recent, 1,755 skin-tone variants via
+  long-press picker, fling-scrolling grid, system font
+  (regenerate data with `tools/gen_emoji.py`)
 - Numbers/symbols pages (?123, =\<)
 - Long-press alternate characters (à á â…, punctuation on `.`)
-- Dark theme, key-press highlight, light vibration
+- Dark theme, key-press highlight, light vibration, production-style
+  vector icons (Material icon language) drawn on Canvas — no emoji
+  glyphs or image assets for UI icons
 - **No INTERNET permission** — nothing you type leaves the phone
 
 ## Architecture
@@ -40,7 +45,8 @@ is a fraction of mainstream keyboards. APK is ~1.2 MB.
    (allow "install from unknown sources" if asked).
 2. Open HalkaBoard → **১. কিবোর্ড চালু করো** → enable HalkaBoard.
 3. Back in the app → **২. HalkaBoard বেছে নাও** → select HalkaBoard.
-4. Type anywhere. EN/বাং button toggles English ⇄ Bangla (Avro).
+4. Type anywhere. EN/BN button toggles English ⇄ অভ্র (Avro); the
+   spacebar shows the active mode (English / অভ্র).
 
 ## Rebuild
 
