@@ -15,9 +15,8 @@ is a fraction of mainstream keyboards. APK is ~1.2 MB.
 - **Bangla (Avro phonetic)** — type in English letters, get Bangla:
   `ami` → আমি, `kemon acho` → কেমন আছো, `bangla` → বাংলা.
   Live composing preview in the suggestion bar; space commits.
-- Suggestion bar — top-3 English word suggestions while typing
-- Toolbar — Copy, Paste, Cut, Select All
-- Emoji panel (~120 emojis, system font, paged)
+- Suggestion bar — top-3 English word suggestions from the first letter; adaptive enter key (Search/Go/Send/Done/Next)
+- Emoji panel — 1,849 emojis in 9 Gboard-style categories + Recent, scrollable grid, system font
 - Numbers/symbols pages (?123, =\<)
 - Long-press alternate characters (à á â…, punctuation on `.`)
 - Dark theme, key-press highlight, light vibration
