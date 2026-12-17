@@ -23,6 +23,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     private val currentWord = StringBuilder() // english word for suggestions
     private var vibrator: Vibrator? = null
     private var buzzEffect: VibrationEffect? = null
+    private var settings = KbSettings()
 
     // suggestion cache: avoid JNI call when prefix unchanged
     private var lastSuggestPrefix: String? = null
@@ -47,6 +48,13 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // re-read settings every open so app changes apply live
+        settings = KbSettings.load(this)
+        keyboardView?.applySettings(settings)
+        if (Build.VERSION.SDK_INT >= 26 && settings.vibrationMs > 0) {
+            buzzEffect = VibrationEffect.createOneShot(
+                settings.vibrationMs.toLong(), VibrationEffect.DEFAULT_AMPLITUDE)
+        }
         composing.clear()
         currentWord.clear()
         lastSuggestPrefix = null
@@ -76,12 +84,52 @@ class HalkaImeService : InputMethodService(), KeyListener {
         super.onFinishInputView(finishingInput)
     }
 
+    override fun onFinishInput() {
+        commitComposing()
+        currentWord.clear()
+        super.onFinishInput()
+    }
+
+    override fun onWindowHidden() {
+        keyboardView?.dismissPopups()
+        commitComposing()
+        super.onWindowHidden()
+    }
+
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
+            candidatesStart, candidatesEnd)
+        // Cursor tapped/moved away from the composing region: commit it
+        // instead of letting it follow the cursor or vanish.
+        if (composing.isNotEmpty() && candidatesStart >= 0 &&
+            (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)) {
+            commitComposing()
+        }
+        if (composing.isEmpty() && !banglaMode) {
+            // reseed suggestion word after cursor jump
+            val before = currentInputConnection?.getTextBeforeCursor(32, 0)
+            currentWord.clear()
+            if (!before.isNullOrEmpty()) {
+                var i = before.length
+                while (i > 0 && before[i - 1].isLetter()) i--
+                if (i < before.length) {
+                    currentWord.append(before.subSequence(i, before.length).toString().lowercase())
+                }
+            }
+            updateSuggestions()
+        }
+    }
+
     private fun buzz() {
+        if (!settings.vibrationOn || settings.vibrationMs <= 0) return
         try {
             val v = vibrator ?: return
             val e = buzzEffect
             if (e != null) v.vibrate(e)
-            else @Suppress("DEPRECATION") v.vibrate(8)
+            else @Suppress("DEPRECATION") v.vibrate(settings.vibrationMs.toLong())
         } catch (_: Exception) { /* vibration is optional */ }
     }
 
@@ -108,7 +156,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     // ---------- suggestions (English) ----------
     private fun updateSuggestions() {
-        if (banglaMode || currentWord.isEmpty()) {
+        if (!settings.suggestionBarOn || banglaMode || currentWord.isEmpty()) {
             keyboardView?.setSuggestions(emptyList())
             return
         }
@@ -132,11 +180,8 @@ class HalkaImeService : InputMethodService(), KeyListener {
         val ic = currentInputConnection ?: return
         if (banglaMode && text.length == 1 &&
             (text[0].isLetter() || text[0].isDigit() || text[0] in ":^$`,.")) {
-            if (text == ".") { // Avro: . = । (dari)
-                commitComposing()
-                ic.commitText("।", 1)
-                return
-            }
+            // '.' joins composing: engine renders dari (taka. -> তাকা।)
+            // and keeps "..." as "...", exactly like desktop Avro.
             // Preserve case: capitals carry Avro meaning (Shift+T = ট).
             composing.append(text)
             updateComposing()
