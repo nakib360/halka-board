@@ -64,18 +64,18 @@ class MainActivity : Activity() {
                 কীভাবে ব্যবহার করবে:
                 1. উপরের প্রথম বাটনে গিয়ে HalkaBoard চালু করো।
                 2. দ্বিতীয় বাটনে HalkaBoard বেছে নাও।
-                3. EN / বাং বাটনে English আর বাংলা (অভ্র) বদলাও।
+                3. EN / BN বাটনে English আর অভ্র বদলাও।
                    অভ্রতে ইংরেজি অক্ষরে লিখলেই বাংলা হবে —
                    যেমন: ami → আমি, kemon acho → কেমন আছো
                 4. উপরের বারে Copy, Paste, Cut, Select All আছে।
-                5. 😀 বাটনে ইমোজি, ?123 বাটনে নম্বর ও চিহ্ন।
+                5. হাসিমুখের বাটনে ইমোজি, ?123 বাটনে নম্বর ও চিহ্ন।
 
                 How to use:
                 1. Enable HalkaBoard from the first button.
                 2. Select HalkaBoard from the second button.
                 3. EN / বাং toggles English and Bangla (Avro phonetic).
                 4. Toolbar: Copy, Paste, Cut, Select All.
-                5. 😀 for emoji, ?123 for numbers & symbols.
+                5. Smiley button for emoji, ?123 for numbers & symbols.
 
                 HalkaBoard ইন্টারনেট ব্যবহার করে না। তোমার লেখা
                 ফোনের বাইরে কোথাও যায় না।

@@ -82,9 +82,6 @@ class KeyboardView(context: Context) : View(context) {
     private val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER; textSize = 26f * density
     }
-    private val tabPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER; textSize = 19f * density
-    }
 
     private class Placed(val key: Key, val rect: RectF)
     private val placed = ArrayList<Placed>(48)
@@ -134,7 +131,7 @@ class KeyboardView(context: Context) : View(context) {
 
     fun setBanglaMode(b: Boolean) {
         banglaMode = b
-        layoutKeys() // labels (EN/BN, space) depend on mode
+        layoutKeys() // labels (EN/BN toggle, অভ্র/English space) depend on mode
         invalidate()
     }
 
@@ -151,6 +148,10 @@ class KeyboardView(context: Context) : View(context) {
 
     // ---- layouts (precomputed rows; dynamic labels resolved at draw time) ----
     private companion object {
+        val TAB_ICONS = arrayOf(
+            KbIcon.RECENT, KbIcon.EMOJI, KbIcon.PERSON, KbIcon.PAW, KbIcon.FOOD,
+            KbIcon.FLIGHT, KbIcon.SPORTS, KbIcon.OBJECTS, KbIcon.SYMBOLS, KbIcon.FLAG
+        )
         val ALT = mapOf(
             "a" to listOf("à", "á", "â", "ä", "ã", "å", "æ"),
             "e" to listOf("è", "é", "ê", "ë"),
@@ -166,16 +167,16 @@ class KeyboardView(context: Context) : View(context) {
         fun bottomRow(symLabel: String, symAction: String): List<Key> = listOf(
             Key(symLabel, symAction, 1.5f),
             Key("EN", "LANG", 1.1f),
-            Key("😀", "EMOJI", 1f),
+            Key("", "EMOJI", 1f),
             Key(",", ",", 0.9f),
             Key("English", "SPACE", 4.6f),
             Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
-            Key("⏎", "ENTER", 1.6f)
+            Key("", "ENTER", 1.6f)
         )
         val ALPHA_ROWS: List<List<Key>> = listOf(
             letters("qwertyuiop"),
             letters("asdfghjkl"),
-            listOf(Key("⇧", "SHIFT", 1.5f)) + letters("zxcvbnm") + listOf(Key("⌫", "DEL", 1.5f)),
+            listOf(Key("", "SHIFT", 1.5f)) + letters("zxcvbnm") + listOf(Key("", "DEL", 1.5f)),
             bottomRow("?123", "SYM")
         )
         val SYM_ROWS: List<List<Key>> = listOf(
@@ -183,7 +184,7 @@ class KeyboardView(context: Context) : View(context) {
             keys(listOf("@", "#", "৳", "%", "&", "-", "+", "(", ")", "/")),
             listOf(Key("=\\<", "SYM2", 1.5f)) +
                 keys(listOf("*", "\"", "'", ":", ";", "!", "?")) +
-                listOf(Key("⌫", "DEL", 1.5f)),
+                listOf(Key("", "DEL", 1.5f)),
             bottomRow("ABC", "ABC")
         )
         val SYM2_ROWS: List<List<Key>> = listOf(
@@ -191,7 +192,7 @@ class KeyboardView(context: Context) : View(context) {
             keys(listOf("£", "¥", "€", "¢", "^", "°", "=", "{", "}", "\\")),
             listOf(Key("?123", "SYM", 1.5f)) +
                 keys(listOf("[", "]", "<", ">", "_", "©", "®")) +
-                listOf(Key("⌫", "DEL", 1.5f)),
+                listOf(Key("", "DEL", 1.5f)),
             bottomRow("ABC", "ABC")
         )
         val EMOJI_BOTTOM: List<List<Key>> = listOf(
@@ -201,8 +202,8 @@ class KeyboardView(context: Context) : View(context) {
                 Key(",", ",", 0.9f),
                 Key("English", "SPACE", 4.6f),
                 Key(".", ".", 0.9f),
-                Key("⌫", "DEL", 1.5f),
-                Key("⏎", "ENTER", 1.6f)
+                Key("", "DEL", 1.5f),
+                Key("", "ENTER", 1.6f)
             )
         )
     }
@@ -269,33 +270,49 @@ class KeyboardView(context: Context) : View(context) {
             else -> keyPaint
         }
         canvas.drawRoundRect(p.rect, corner, corner, paint)
+        // functional keys get crisp vector icons, never emoji glyphs
+        val icon: KbIcon? = when (action) {
+            "EMOJI" -> KbIcon.EMOJI
+            "SHIFT" -> KbIcon.SHIFT
+            "DEL" -> KbIcon.BACKSPACE
+            "ENTER" -> enterIcon()
+            else -> null
+        }
+        if (icon != null) {
+            val dark = action == "ENTER" || (action == "SHIFT" && shiftState > 0)
+            Icons.draw(
+                canvas, icon, p.rect.centerX(), p.rect.centerY(),
+                26f * density,
+                if (dark) 0xFF101114.toInt() else 0xFFE8EBF0.toInt(),
+                filled = action == "SHIFT" && shiftState > 0
+            )
+            if (action == "SHIFT" && shiftState == 2) {
+                canvas.drawCircle(p.rect.centerX(), p.rect.bottom - 7f * density, 2.5f * density, bgPaint)
+            }
+            return
+        }
         val label = when (action) {
             "LANG" -> if (banglaMode) "BN" else "EN"
-            "SPACE" -> if (banglaMode) "বাংলা" else "English"
-            "ENTER" -> enterLabel()
+            "SPACE" -> if (banglaMode) "অভ্র" else "English"
             else -> if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0)
                 p.key.upperLabel else p.key.label
         }
         val tp = if (label.length > 2 && action != "SPACE") smallTextPaint else textPaint
         val oldColor = tp.color
-        if (action == "ENTER" || (action == "SHIFT" && shiftState > 0)) tp.color = 0xFF101114.toInt()
         if (action == "SPACE") tp.color = 0xFF9AA3B2.toInt()
         val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
         canvas.drawText(label, p.rect.centerX(), ty, tp)
         tp.color = oldColor
-        if (action == "SHIFT" && shiftState == 2) {
-            canvas.drawCircle(p.rect.centerX(), p.rect.bottom - 7f * density, 2.5f * density, bgPaint)
-        }
     }
 
-    private fun enterLabel(): String = when (enterAction) {
-        EditorInfo.IME_ACTION_SEARCH -> "🔍"
-        EditorInfo.IME_ACTION_GO -> "Go"
-        EditorInfo.IME_ACTION_SEND -> "Send"
-        EditorInfo.IME_ACTION_DONE -> "Done"
-        EditorInfo.IME_ACTION_NEXT -> "Next"
-        EditorInfo.IME_ACTION_PREVIOUS -> "Prev"
-        else -> "⏎"
+    private fun enterIcon(): KbIcon = when (enterAction) {
+        EditorInfo.IME_ACTION_SEARCH -> KbIcon.SEARCH
+        EditorInfo.IME_ACTION_GO -> KbIcon.NEXT
+        EditorInfo.IME_ACTION_SEND -> KbIcon.SEND
+        EditorInfo.IME_ACTION_DONE -> KbIcon.DONE
+        EditorInfo.IME_ACTION_NEXT -> KbIcon.NEXT
+        EditorInfo.IME_ACTION_PREVIOUS -> KbIcon.PREV
+        else -> KbIcon.ENTER
     }
 
     private fun drawSuggestionBar(canvas: Canvas) {
@@ -325,9 +342,8 @@ class KeyboardView(context: Context) : View(context) {
         if (emojiCategory == 0) recentEmojis else EmojiData.emojis(emojiCategory - 1)
 
     private fun drawEmojiTabs(canvas: Canvas) {
-        val tabs = EmojiData.categoryIcons.size + 1 // + Recent
+        val tabs = TAB_ICONS.size // Recent + 9 categories
         val tabW = width / tabs.toFloat()
-        val ty = barH / 2 - (tabPaint.descent() + tabPaint.ascent()) / 2
         for (i in 0 until tabs) {
             val cx = tabW * i + tabW / 2
             if (i == emojiCategory) {
@@ -335,7 +351,10 @@ class KeyboardView(context: Context) : View(context) {
                     RectF(tabW * i + 4f * density, 6f * density, tabW * (i + 1) - 4f * density, barH - 6f * density),
                     corner, corner, keyPaint)
             }
-            canvas.drawText(if (i == 0) "🕘" else EmojiData.categoryIcons[i - 1], cx, ty, tabPaint)
+            Icons.draw(
+                canvas, TAB_ICONS[i], cx, barH / 2, 24f * density,
+                if (i == emojiCategory) 0xFFF5A623.toInt() else 0xFF9AA3B2.toInt()
+            )
         }
     }
 
@@ -447,7 +466,7 @@ class KeyboardView(context: Context) : View(context) {
     private fun handleDown(pointerId: Int, x: Float, y: Float) {
         if (y < barH) {
             if (mode == KbMode.EMOJI) {
-                val tabs = EmojiData.categoryIcons.size + 1
+                val tabs = TAB_ICONS.size
                 val idx = (x / (width / tabs.toFloat())).toInt().coerceIn(0, tabs - 1)
                 if (idx != emojiCategory) {
                     emojiCategory = idx
