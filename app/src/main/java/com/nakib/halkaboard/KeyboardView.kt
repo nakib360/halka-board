@@ -59,7 +59,7 @@ class KeyboardView(context: Context) : View(context) {
     private var composingPreview: String = ""
 
     private val density = resources.displayMetrics.density
-    private val barH = 48f * density
+    private val barH = 38f * density
     private val rowH = 56f * density
     private val gapH = 3f * density   // horizontal half-gap unit
     private val gapV = 3.5f * density // vertical half-gap unit
@@ -385,14 +385,19 @@ class KeyboardView(context: Context) : View(context) {
             canvas.drawText(composingPreview, width / 2f, ty, barTextPaint)
             barTextPaint.isFakeBoldText = false
         } else if (suggestions.isNotEmpty()) {
+            // Current typed word in the MIDDLE, suggestions on both sides.
             barTextPaint.textSize = 16f * density
             val slotW = width / 3f
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-            for (i in 0 until minOf(3, suggestions.size)) {
+            // slot -> suggestion index: left=1, center=0 (typed), right=2
+            val slotIndex = intArrayOf(1, 0, 2)
+            for (slot in 0 until 3) {
+                val i = slotIndex[slot]
+                if (i >= suggestions.size) continue
                 barTextPaint.color = if (i == 0) 0xFFE8EBF0.toInt() else 0xFF9AA3B2.toInt()
                 barTextPaint.isFakeBoldText = i == 0
-                canvas.drawText(suggestions[i], slotW * i + slotW / 2, ty, barTextPaint)
-                if (i > 0) canvas.drawLine(slotW * i, barH * 0.25f, slotW * i, barH * 0.75f, dividerPaint)
+                canvas.drawText(suggestions[i], slotW * slot + slotW / 2, ty, barTextPaint)
+                if (slot > 0) canvas.drawLine(slotW * slot, barH * 0.25f, slotW * slot, barH * 0.75f, dividerPaint)
             }
             barTextPaint.isFakeBoldText = false
         }
@@ -614,7 +619,8 @@ class KeyboardView(context: Context) : View(context) {
                     invalidate()
                 }
             } else if (suggestions.isNotEmpty() && composingPreview.isEmpty()) {
-                val idx = (x / (width / 3f)).toInt()
+                val slot = (x / (width / 3f)).toInt().coerceIn(0, 2)
+                val idx = intArrayOf(1, 0, 2)[slot]
                 if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
             }
             return
