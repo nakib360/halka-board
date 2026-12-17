@@ -21,6 +21,8 @@ interface KeyListener {
     fun onSpace()
     fun onSuggestion(word: String)
     fun onLanguageToggle()
+    /** Character shown in the key-press preview bubble for [text]. */
+    fun previewText(text: String): String = text
 }
 
 enum class KbMode { ALPHA, SYMBOLS, EMOJI }
@@ -90,6 +92,14 @@ class KeyboardView(context: Context) : View(context) {
     private val pressedKeys = HashSet<Placed>()
     private val pointerKeys = HashMap<Int, Placed>()
     private var altPopup: List<Placed> = emptyList()
+    // key-press preview bubble (Gboard-style)
+    private var previewText: String? = null
+    private var previewPointerId: Int = -1
+    private val previewRect = RectF()
+    private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF3A3E47.toInt() }
+    private val previewTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = 30f * density
+    }
     private var altSelected: Int = -1
     private var altPointerId: Int = -1
     private var symbolPage2 = false
@@ -141,6 +151,7 @@ class KeyboardView(context: Context) : View(context) {
         if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) invalidate()
         altPopup = emptyList(); altSelected = -1; altPointerId = -1
         tonePopup = emptyList(); toneSelected = -1
+        previewText = null; previewPointerId = -1
     }
 
     fun setMode(m: KbMode) {
@@ -286,6 +297,12 @@ class KeyboardView(context: Context) : View(context) {
             canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
         }
         textPaint.color = Color.WHITE
+        if (previewText != null && altPopup.isEmpty()) {
+            canvas.drawRoundRect(previewRect, corner * 1.4f, corner * 1.4f, previewPaint)
+            val ty = previewRect.centerY() -
+                (previewTextPaint.descent() + previewTextPaint.ascent()) / 2
+            canvas.drawText(previewText!!, previewRect.centerX(), ty, previewTextPaint)
+        }
         if (tonePopup.isNotEmpty()) drawTonePopup(canvas)
     }
 
@@ -555,6 +572,31 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
+    private fun showPreview(pointerId: Int, p: Placed, x: Float) {
+        if (p.key.action.length != 1) { previewText = null; previewPointerId = -1; return }
+        var text = p.key.action
+        if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0) text = p.key.upperLabel
+        previewText = listener?.previewText(text) ?: text
+        previewPointerId = pointerId
+        movePreview(p, x)
+    }
+
+    private fun movePreview(p: Placed, x: Float) {
+        val w = maxOf(p.rect.width() * 1.25f, 54f * density)
+        val h = rowH * 1.18f
+        val cx = x.coerceIn(w / 2 + gapH, width - w / 2 - gapH)
+        val bottom = (p.rect.top - gapV).coerceAtLeast(barH + h)
+        val old = RectF(previewRect)
+        previewRect.set(cx - w / 2, bottom - h, cx + w / 2, bottom)
+        invalidateRect(old); invalidateRect(previewRect)
+    }
+
+    private fun hidePreview(pointerId: Int) {
+        if (pointerId != previewPointerId) return
+        previewText = null; previewPointerId = -1
+        invalidateRect(previewRect)
+    }
+
     private fun handleDown(pointerId: Int, x: Float, y: Float) {
         // A new touch supersedes any pending long-press and any visible popup.
         longPressRunnable?.let { handler.removeCallbacks(it) }
@@ -619,6 +661,7 @@ class KeyboardView(context: Context) : View(context) {
         pointerKeys[pointerId] = p
         pressedKeys.add(p)
         invalidateRect(p.rect)
+        showPreview(pointerId, p, x)
         // fire immediately on touch-down: zero perceived typing lag
         fireKey(p.key)
         if (p.key.action == "DEL") {
@@ -651,6 +694,7 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun handleUp(pointerId: Int, x: Float, y: Float, cancelled: Boolean) {
+        hidePreview(pointerId)
         if (pointerId == altPointerId) {
             longPressRunnable?.let { handler.removeCallbacks(it) }
             if (!cancelled && altPopup.isNotEmpty() && altSelected >= 0) {
@@ -713,6 +757,11 @@ class KeyboardView(context: Context) : View(context) {
                 handleDown(event.getPointerId(i), event.getX(i), event.getY(i))
             }
             MotionEvent.ACTION_MOVE -> {
+                if (previewText != null) {
+                    val pi = event.findPointerIndex(previewPointerId)
+                    val pp = pointerKeys[previewPointerId]
+                    if (pi >= 0 && pp != null) movePreview(pp, event.getX(pi))
+                }
                 if (mode == KbMode.EMOJI && emojiTouchActive) {
                     handleEmojiMove(event)
                 } else if (altPopup.isNotEmpty()) {

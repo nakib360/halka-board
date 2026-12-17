@@ -223,6 +223,18 @@ class HalkaImeService : InputMethodService(), KeyListener {
         keyboardView?.setSuggestions(emptyList())
     }
 
+    override fun previewText(text: String): String {
+        if (!banglaMode || text.length != 1 || !text[0].isLetter()) return text
+        // Show the Bangla result of adding this letter to the composing word:
+        // the changed tail of the transliteration (e.g. ট for Shift+T).
+        val before = if (composing.isEmpty()) "" else RustCore.transliterateSafe(composing.toString())
+        val after = RustCore.transliterateSafe(composing.toString() + text)
+        var i = 0
+        while (i < minOf(before.length, after.length) && before[i] == after[i]) i++
+        val tail = after.substring(i)
+        return if (tail.isEmpty()) after else tail
+    }
+
     override fun onLanguageToggle() {
         buzz()
         commitComposing()
