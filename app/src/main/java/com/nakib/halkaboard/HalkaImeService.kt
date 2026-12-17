@@ -130,8 +130,15 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onText(text: String) {
         buzz()
         val ic = currentInputConnection ?: return
-        if (banglaMode && text.length == 1 && text[0].isLetter()) {
-            composing.append(text.lowercase())
+        if (banglaMode && text.length == 1 &&
+            (text[0].isLetter() || text[0].isDigit() || text[0] in ":^$`,.")) {
+            if (text == ".") { // Avro: . = । (dari)
+                commitComposing()
+                ic.commitText("।", 1)
+                return
+            }
+            // Preserve case: capitals carry Avro meaning (Shift+T = ট).
+            composing.append(text)
             updateComposing()
             return
         }
