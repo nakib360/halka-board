@@ -8,4 +8,5 @@ rust-core/.cargo/
 app/src/main/jniLibs/
 *.apk
 .idea/
+*.idsig
 .env.local
