@@ -71,6 +71,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        keyboardView?.dismissPopups()
         commitComposing()
         super.onFinishInputView(finishingInput)
     }

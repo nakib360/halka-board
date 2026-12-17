@@ -69,6 +69,8 @@ class KeyboardView(context: Context) : View(context) {
     private val keyPressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF454A55.toInt() }
     private val specialPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF1D1F24.toInt() }
     private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFF5A623.toInt() }
+    private val popupPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF3A3E47.toInt() }
+    private val popupSelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF5A6270.toInt() }
     private val dividerPaint = Paint().apply { color = 0xFF2B2D33.toInt(); strokeWidth = density }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = 20f * density
@@ -130,7 +132,19 @@ class KeyboardView(context: Context) : View(context) {
         invalidate(0, 0, width, barH.toInt())
     }
 
+    /** Dismiss any floating popup and cancel pending long-press timers. */
+    fun dismissPopups() {
+        longPressRunnable?.let { handler.removeCallbacks(it) }
+        longPressRunnable = null
+        toneLongPress?.let { handler.removeCallbacks(it) }
+        toneLongPress = null
+        if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) invalidate()
+        altPopup = emptyList(); altSelected = -1; altPointerId = -1
+        tonePopup = emptyList(); toneSelected = -1
+    }
+
     fun setMode(m: KbMode) {
+        dismissPopups()
         mode = m
         if (m == KbMode.EMOJI) {
             emojiScrollY = 0f
@@ -143,6 +157,7 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     fun setBanglaMode(b: Boolean) {
+        dismissPopups()
         banglaMode = b
         layoutKeys() // labels (EN/BN toggle, অভ্র/English space) depend on mode
         invalidate()
@@ -265,8 +280,8 @@ class KeyboardView(context: Context) : View(context) {
         for (p in placed) drawKey(canvas, p)
         for ((idx, p) in altPopup.withIndex()) {
             canvas.drawRoundRect(p.rect, corner, corner,
-                if (idx == altSelected) accentPaint else keyPressPaint)
-            textPaint.color = if (idx == altSelected) 0xFF101114.toInt() else Color.WHITE
+                if (idx == altSelected) popupSelPaint else popupPaint)
+            textPaint.color = Color.WHITE
             val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
             canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
         }
@@ -279,10 +294,10 @@ class KeyboardView(context: Context) : View(context) {
         val last = tonePopup.last().rect
         pillRect.set(first.left - 4f * density, first.top - 4f * density,
             last.right + 4f * density, last.bottom + 4f * density)
-        canvas.drawRoundRect(pillRect, corner, corner, keyPressPaint)
+        canvas.drawRoundRect(pillRect, corner, corner, popupPaint)
         val ty0 = -(emojiPaint.descent() + emojiPaint.ascent()) / 2
         for ((idx, p) in tonePopup.withIndex()) {
-            if (idx == toneSelected) canvas.drawRoundRect(p.rect, corner, corner, accentPaint)
+            if (idx == toneSelected) canvas.drawRoundRect(p.rect, corner, corner, popupSelPaint)
             canvas.drawText(p.key.label, p.rect.centerX(), p.rect.centerY() + ty0, emojiPaint)
         }
     }
@@ -541,6 +556,10 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun handleDown(pointerId: Int, x: Float, y: Float) {
+        // A new touch supersedes any pending long-press and any visible popup.
+        longPressRunnable?.let { handler.removeCallbacks(it) }
+        longPressRunnable = null
+        if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) dismissPopups()
         if (y < barH) {
             if (mode == KbMode.EMOJI) {
                 val tabs = TAB_ICONS.size
@@ -613,6 +632,7 @@ class KeyboardView(context: Context) : View(context) {
         } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
             altPointerId = pointerId
             longPressRunnable = Runnable {
+                if (pointerKeys[pointerId] != p) return@Runnable
                 val alts = p.key.alternates
                 val pw = minOf(width / alts.size.toFloat(), 52f * density)
                 var startX = (p.rect.centerX() - pw * alts.size / 2)
@@ -663,6 +683,29 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
+    private fun handleEmojiMove(event: MotionEvent) {
+        val y = event.y
+        if (tonePopup.isNotEmpty()) {
+            val x = event.x
+            val idx = tonePopup.indexOfFirst { it.rect.contains(x, y) }
+            if (idx >= 0 && idx != toneSelected) { toneSelected = idx; invalidate() }
+        } else {
+            val dy = emojiLastY - y
+            emojiMoved = kotlin.math.abs(y - emojiTouchStartY)
+            val now = System.currentTimeMillis()
+            val dt = (now - emojiLastMoveTime).coerceAtLeast(1)
+            emojiVelocity = emojiVelocity * 0.7f + (dy * 1000f / dt) * 0.3f
+            emojiLastMoveTime = now
+            emojiLastY = y
+            if (emojiMoved > 8f * density) {
+                toneLongPress?.let { handler.removeCallbacks(it) }
+                toneLongPress = null
+                emojiScrollY = (emojiScrollY + dy).coerceIn(0f, maxEmojiScroll())
+                invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
+            }
+        }
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -670,34 +713,14 @@ class KeyboardView(context: Context) : View(context) {
                 handleDown(event.getPointerId(i), event.getX(i), event.getY(i))
             }
             MotionEvent.ACTION_MOVE -> {
-                if (altPopup.isNotEmpty()) {
+                if (mode == KbMode.EMOJI && emojiTouchActive) {
+                    handleEmojiMove(event)
+                } else if (altPopup.isNotEmpty()) {
                     val i = event.findPointerIndex(altPointerId)
                     if (i >= 0) {
                         val x = event.getX(i)
                         val idx = altPopup.indexOfFirst { x >= it.rect.left - gapH && x <= it.rect.right + gapH }
                         if (idx >= 0 && idx != altSelected) { altSelected = idx; invalidate() }
-                    }
-                } else if (mode == KbMode.EMOJI && emojiTouchActive) {
-                    val y = event.y
-                    if (tonePopup.isNotEmpty()) {
-                        val x = event.x
-                        val idx = tonePopup.indexOfFirst { it.rect.contains(x, y) }
-                        if (idx >= 0 && idx != toneSelected) { toneSelected = idx; invalidate() }
-                    } else {
-                        val dy = emojiLastY - y
-                        emojiMoved = kotlin.math.abs(y - emojiTouchStartY)
-                        val now = System.currentTimeMillis()
-                        val dt = (now - emojiLastMoveTime).coerceAtLeast(1)
-                        // scroll velocity px/sec, smoothed
-                        emojiVelocity = emojiVelocity * 0.7f + (dy * 1000f / dt) * 0.3f
-                        emojiLastMoveTime = now
-                        emojiLastY = y
-                        if (emojiMoved > 8f * density) {
-                            toneLongPress?.let { handler.removeCallbacks(it) }
-                            toneLongPress = null
-                            emojiScrollY = (emojiScrollY + dy).coerceIn(0f, maxEmojiScroll())
-                            invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
-                        }
                     }
                 }
             }
@@ -720,6 +743,7 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        dismissPopups()
         longPressRunnable?.let { handler.removeCallbacks(it) }
         repeatRunnable?.let { handler.removeCallbacks(it) }
         toneLongPress?.let { handler.removeCallbacks(it) }
