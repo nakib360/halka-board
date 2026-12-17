@@ -112,6 +112,8 @@ class KeyboardView(context: Context) : View(context) {
     private var emojiMoved = 0f
     private var emojiPressedIndex = -1
     private var emojiTouchActive = false
+    private var emojiPointerId = -1
+    private var emojiScrollStart = 0f
     private var emojiVelocity = 0f // scroll px/sec for fling
     private var emojiLastMoveTime = 0L
     private var flingRunnable: Runnable? = null
@@ -466,7 +468,7 @@ class KeyboardView(context: Context) : View(context) {
             val content = viewport + maxScroll
             val thumbH = maxOf(28f * density, viewport * viewport / content)
             val thumbY = top + (viewport - thumbH) * (emojiScrollY / maxScroll)
-            scrollThumbRect.set(width - 5f * density, thumbY, width - 2f * density, thumbY + thumbH)
+            scrollThumbRect.set(width - 6f * density, thumbY, width - 2f * density, thumbY + thumbH)
             canvas.drawRoundRect(scrollThumbRect, 2f * density, 2f * density, keyPressPaint)
         }
         // category name + count pill
@@ -620,6 +622,8 @@ class KeyboardView(context: Context) : View(context) {
         if (mode == KbMode.EMOJI && y < emojiGridBottom()) {
             stopFling()
             emojiTouchActive = true
+            emojiPointerId = pointerId
+            emojiScrollStart = emojiScrollY
             emojiTouchStartY = y; emojiLastY = y; emojiMoved = 0f
             emojiVelocity = 0f; emojiLastMoveTime = System.currentTimeMillis()
             val col = (x / emojiCellW()).toInt().coerceIn(0, 7)
@@ -709,48 +713,57 @@ class KeyboardView(context: Context) : View(context) {
             pressedKeys.remove(p)
             invalidateRect(p.rect)
         }
-        if (mode == KbMode.EMOJI && emojiTouchActive) {
+        if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
             toneLongPress?.let { handler.removeCallbacks(it) }
             toneLongPress = null
             if (!cancelled && tonePopup.isNotEmpty()) {
                 if (toneSelected in tonePopup.indices) pickEmoji(tonePopup[toneSelected].key.action)
-            } else if (!cancelled && emojiPressedIndex >= 0 && emojiMoved < 12f * density) {
+            } else if (!cancelled && emojiPressedIndex >= 0 && emojiMoved < 10f * density) {
                 val list = currentEmojis()
                 if (emojiPressedIndex in list.indices) pickEmoji(list[emojiPressedIndex])
-            } else if (!cancelled && emojiMoved >= 12f * density) {
+            } else if (!cancelled && emojiMoved >= 10f * density) {
                 startFling()
             }
             tonePopup = emptyList(); toneSelected = -1
             emojiPressedIndex = -1
-            emojiTouchActive = false
+            emojiTouchActive = false; emojiPointerId = -1
             invalidate()
         }
     }
 
     private fun handleEmojiMove(event: MotionEvent) {
-        val y = event.y
+        val i = event.findPointerIndex(emojiPointerId)
+        if (i < 0) return
+        val x = event.getX(i); val y = event.getY(i)
         if (tonePopup.isNotEmpty()) {
-            val x = event.x
             val idx = tonePopup.indexOfFirst { it.rect.contains(x, y) }
             if (idx >= 0 && idx != toneSelected) { toneSelected = idx; invalidate() }
-        } else {
-            val dy = emojiLastY - y
-            emojiMoved = kotlin.math.abs(y - emojiTouchStartY)
-            val now = System.currentTimeMillis()
-            val dt = (now - emojiLastMoveTime).coerceAtLeast(1)
-            emojiVelocity = emojiVelocity * 0.7f + (dy * 1000f / dt) * 0.3f
-            emojiLastMoveTime = now
-            emojiLastY = y
-            if (emojiMoved > 8f * density) {
-                toneLongPress?.let { handler.removeCallbacks(it) }
-                toneLongPress = null
-                emojiScrollY = (emojiScrollY + dy).coerceIn(0f, maxEmojiScroll())
-                invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
-            }
+            return
+        }
+        // Anchored scrolling: offset follows total finger travel from touch
+        // start, so no delta can be lost between MOVE events.
+        emojiMoved = kotlin.math.abs(y - emojiTouchStartY)
+        val now = System.currentTimeMillis()
+        val dt = (now - emojiLastMoveTime).coerceAtLeast(1)
+        val dy = emojiLastY - y
+        emojiVelocity = emojiVelocity * 0.65f + (dy * 1000f / dt) * 0.35f
+        emojiLastMoveTime = now
+        emojiLastY = y
+        if (emojiMoved > 4f * density) {
+            toneLongPress?.let { handler.removeCallbacks(it) }
+            toneLongPress = null
+            emojiPressedIndex = -1
+            emojiScrollY = (emojiScrollStart + (emojiTouchStartY - y))
+                .coerceIn(0f, maxEmojiScroll())
+            invalidate(0, barH.toInt(), width, emojiGridBottom().toInt())
         }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            // The IME window parent must never steal our drags (emoji scroll).
+            parent?.requestDisallowInterceptTouchEvent(true)
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = event.actionIndex
@@ -762,7 +775,7 @@ class KeyboardView(context: Context) : View(context) {
                     val pp = pointerKeys[previewPointerId]
                     if (pi >= 0 && pp != null) movePreview(pp, event.getX(pi))
                 }
-                if (mode == KbMode.EMOJI && emojiTouchActive) {
+                if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
                     handleEmojiMove(event)
                 } else if (altPopup.isNotEmpty()) {
                     val i = event.findPointerIndex(altPointerId)
@@ -782,7 +795,7 @@ class KeyboardView(context: Context) : View(context) {
                 repeatRunnable?.let { handler.removeCallbacks(it) }
                 altPopup = emptyList(); altSelected = -1; altPointerId = -1
                 pointerKeys.clear(); pressedKeys.clear(); emojiPressedIndex = -1
-                emojiTouchActive = false; tonePopup = emptyList(); toneSelected = -1
+                emojiTouchActive = false; emojiPointerId = -1; tonePopup = emptyList(); toneSelected = -1
                 toneLongPress?.let { handler.removeCallbacks(it) }; toneLongPress = null
                 stopFling()
                 invalidate()
