@@ -22,6 +22,11 @@ data class KbSettings(
     val previewOn: Boolean = true,
     val animationsOn: Boolean = true,
     val suggestionBarOn: Boolean = true,
+    val numberRowOn: Boolean = true,
+    val doubleSpacePeriodOn: Boolean = true,
+    val autoCapitalizeOn: Boolean = true,
+    val toolbarOn: Boolean = true,
+    val clipboardOn: Boolean = true,
     val accentOverride: Int = 0 // 0 = theme accent
 ) {
     companion object {
@@ -52,6 +57,11 @@ data class KbSettings(
                 previewOn = p.getBoolean("preview_on", true),
                 animationsOn = p.getBoolean("animations_on", true),
                 suggestionBarOn = p.getBoolean("suggestion_bar_on", true),
+                numberRowOn = p.getBoolean("number_row_on", true),
+                doubleSpacePeriodOn = p.getBoolean("double_space_period_on", true),
+                autoCapitalizeOn = p.getBoolean("auto_capitalize_on", true),
+                toolbarOn = p.getBoolean("toolbar_on", true),
+                clipboardOn = p.getBoolean("clipboard_on", true),
                 accentOverride = p.getInt("accent", 0)
             )
         }
@@ -70,6 +80,11 @@ data class KbSettings(
                 .putBoolean("preview_on", s.previewOn)
                 .putBoolean("animations_on", s.animationsOn)
                 .putBoolean("suggestion_bar_on", s.suggestionBarOn)
+                .putBoolean("number_row_on", s.numberRowOn)
+                .putBoolean("double_space_period_on", s.doubleSpacePeriodOn)
+                .putBoolean("auto_capitalize_on", s.autoCapitalizeOn)
+                .putBoolean("toolbar_on", s.toolbarOn)
+                .putBoolean("clipboard_on", s.clipboardOn)
                 .putInt("accent", s.accentOverride)
                 .apply()
         }
@@ -77,8 +92,12 @@ data class KbSettings(
         fun reset(context: Context) {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val recent = p.getString("recent_emoji", null)
+            val clips = p.getString("clip_history", null)
             p.edit().clear().apply()
-            if (recent != null) p.edit().putString("recent_emoji", recent).apply()
+            val e = p.edit()
+            if (recent != null) e.putString("recent_emoji", recent)
+            if (clips != null) e.putString("clip_history", clips)
+            e.apply()
         }
     }
 }
