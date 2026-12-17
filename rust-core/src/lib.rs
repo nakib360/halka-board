@@ -149,10 +149,10 @@ const WORDS: &str = include_str!("words.txt");
 /// Top-3 English suggestions for a prefix (case-insensitive).
 pub fn suggest(prefix: &str) -> Vec<String> {
     let p = prefix.to_lowercase();
-    if p.len() < 2 { return Vec::new(); }
+    if p.is_empty() { return Vec::new(); }
     let mut out = Vec::with_capacity(3);
     for w in WORDS.lines() {
-        if w.len() > p.len() && w.starts_with(&p) {
+        if w.len() >= p.len() && w.starts_with(&p) {
             out.push(w.to_string());
             if out.len() == 3 { break; }
         }

@@ -16,7 +16,6 @@ interface KeyListener {
     fun onBackspace()
     fun onEnter()
     fun onSpace()
-    fun onToolbar(action: String) // copy, paste, cut, all
     fun onSuggestion(word: String)
     fun onLanguageToggle()
 }
@@ -35,6 +34,11 @@ private data class Key(
  * No layouts, no images, no Compose — minimal RAM for 2 GB devices.
  */
 class KeyboardView(context: Context) : View(context) {
+    companion object {
+        private val COLOR_ACCENT = Color.parseColor("#F5A623")
+        private val COLOR_TEXT = Color.parseColor("#E8EBF0")
+        private val COLOR_MUTED = Color.parseColor("#9AA3B2")
+    }
 
     var listener: KeyListener? = null
     var mode: KbMode = KbMode.ALPHA
@@ -46,6 +50,7 @@ class KeyboardView(context: Context) : View(context) {
     private var composingPreview: String = ""
 
     private val density = resources.displayMetrics.density
+    private val dividerPaint = Paint().apply { color = Color.parseColor("#2A2E37"); strokeWidth = density }
     private val barH = 46f * density
     private val rowH = 54f * density
     private val gap = 3f * density
@@ -80,7 +85,8 @@ class KeyboardView(context: Context) : View(context) {
     fun setSuggestions(list: List<String>) { suggestions = list; invalidate() }
     fun setComposingPreview(text: String) { composingPreview = text; invalidate() }
 
-    fun setMode(m: KbMode) { mode = m; requestLayout(); invalidate() }
+    fun setMode(m: KbMode) { mode = m; layoutKeys(); requestLayout(); invalidate() }
+    fun setBanglaMode(b: Boolean) { banglaMode = b; layoutKeys(); invalidate() }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         val w = MeasureSpec.getSize(widthSpec)
@@ -269,52 +275,32 @@ class KeyboardView(context: Context) : View(context) {
         }
     }
 
-    private val toolbar = listOf("⧉ Copy" to "copy", "Paste" to "paste", "Cut" to "cut", "All" to "all")
-
     private fun drawBar(canvas: Canvas) {
-        barTextPaint.textSize = 13.5f * density
-        val toolW = width * 0.115f
-        for ((i, t) in toolbar.withIndex()) {
-            val cx = toolW * i + toolW / 2
-            val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-            barTextPaint.color = Color.parseColor("#9AA3B2")
-            canvas.drawText(t.first, cx, ty, barTextPaint)
-        }
-        val startX = toolW * toolbar.size
-        val areaW = width - startX
+        // Suggestion bar: full width, 3 slots (toolbar removed per user request)
         if (composingPreview.isNotEmpty()) {
             barTextPaint.textSize = 18f * density
-            barTextPaint.color = Color.parseColor("#F5A623")
+            barTextPaint.color = COLOR_ACCENT
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-            canvas.drawText(composingPreview, startX + areaW / 2, ty, barTextPaint)
+            canvas.drawText(composingPreview, width / 2f, ty, barTextPaint)
         } else if (suggestions.isNotEmpty()) {
             barTextPaint.textSize = 16f * density
-            barTextPaint.color = Color.parseColor("#E8EBF0")
-            val slotW = areaW / 3f
+            val slotW = width / 3f
             for ((i, s) in suggestions.take(3).withIndex()) {
+                barTextPaint.color = if (i == 0) COLOR_TEXT else COLOR_MUTED
+                barTextPaint.isFakeBoldText = i == 0
                 val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-                canvas.drawText(s, startX + slotW * i + slotW / 2, ty, barTextPaint)
-                if (i > 0) {
-                    canvas.drawLine(startX + slotW * i, barH * 0.25f, startX + slotW * i, barH * 0.75f,
-                        Paint().apply { color = Color.parseColor("#2A2E37"); strokeWidth = density })
-                }
+                canvas.drawText(s, slotW * i + slotW / 2, ty, barTextPaint)
+                if (i > 0) canvas.drawLine(slotW * i, barH * 0.25f, slotW * i, barH * 0.75f, dividerPaint)
             }
+            barTextPaint.isFakeBoldText = false
         }
     }
 
     private fun barTap(x: Float): Boolean {
-        val toolW = width * 0.115f
-        if (x < toolW * toolbar.size) {
-            val idx = (x / toolW).toInt().coerceIn(0, toolbar.size - 1)
-            listener?.onToolbar(toolbar[idx].second)
-            return true
-        }
         if (suggestions.isNotEmpty() && composingPreview.isEmpty()) {
-            val startX = toolW * toolbar.size
-            val slotW = (width - startX) / 3f
-            val idx = ((x - startX) / slotW).toInt()
+            val slotW = width / 3f
+            val idx = (x / slotW).toInt()
             if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
-            return true
         }
         return true
     }

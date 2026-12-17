@@ -1,13 +1,10 @@
 package com.nakib.halkaboard
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 
@@ -85,7 +82,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     // ---------- suggestions (English) ----------
     private fun updateSuggestions() {
-        if (banglaMode || currentWord.length < 2) {
+        if (banglaMode || currentWord.isEmpty()) {
             keyboardView?.setSuggestions(emptyList())
             return
         }
@@ -171,46 +168,11 @@ class HalkaImeService : InputMethodService(), KeyListener {
         banglaMode = !banglaMode
         currentWord.clear()
         keyboardView?.let {
-            it.banglaMode = banglaMode
+            it.setBanglaMode(banglaMode)
             it.setSuggestions(emptyList())
             it.setComposingPreview("")
             it.invalidate()
         }
     }
 
-    override fun onToolbar(action: String) {
-        buzz()
-        val ic = currentInputConnection ?: return
-        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        when (action) {
-            "copy" -> {
-                val sel = ic.getSelectedText(0)
-                if (!sel.isNullOrEmpty()) {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("HalkaBoard", sel))
-                }
-            }
-            "cut" -> {
-                val sel = ic.getSelectedText(0)
-                if (!sel.isNullOrEmpty()) {
-                    clipboard.setPrimaryClip(ClipData.newPlainText("HalkaBoard", sel))
-                    ic.commitText("", 1)
-                }
-            }
-            "paste" -> {
-                commitComposing()
-                val clip = clipboard.primaryClip
-                if (clip != null && clip.itemCount > 0) {
-                    val text = clip.getItemAt(0).coerceToText(this)
-                    if (!text.isNullOrEmpty()) ic.commitText(text, 1)
-                }
-            }
-            "all" -> {
-                // select all via key events (works in most editors)
-                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT))
-                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A))
-                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A))
-                ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT))
-            }
-        }
-    }
 }
