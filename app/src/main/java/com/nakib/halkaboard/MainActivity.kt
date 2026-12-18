@@ -465,8 +465,43 @@ class MainActivity : Activity() {
         card.addView(divider())
         card.addView(toggleRow(
             IconKind.CLIPBOARD, tr("Clipboard history", "ক্লিপবোর্ড হিস্ট্রি"),
-            tr("Last copies, this phone only", "শেষ কপিগুলো, শুধু এই ফোনেই"), current.clipboardOn
-        ) { current = current.copy(clipboardOn = it); persist() })
+            tr(
+                "Off by default. When on, saves your last 10 copied texts " +
+                    "(up to 2,000 characters each) on this phone only — " +
+                    "never from password fields or clips marked sensitive. " +
+                    "Turning it off deletes the saved history.",
+                "ডিফল্টে বন্ধ। চালু করলে শেষ ১০টি কপি করা লেখা (প্রতিটি " +
+                    "সর্বোচ্চ ২,০০০ অক্ষর) শুধু এই ফোনেই সংরক্ষণ করে — " +
+                    "পাসওয়ার্ড ফিল্ড বা sensitive হিসেবে চিহ্নিত কপি কখনোই নয়। " +
+                    "বন্ধ করলেই সংরক্ষিত হিস্ট্রি মুছে যায়।"
+            ), current.clipboardOn
+        ) { on ->
+            current = current.copy(clipboardOn = on); persist()
+            // Disabling deletes the stored history immediately, not
+            // just stops collecting new copies.
+            if (!on) KbSettings.clearClipHistory(this)
+        })
+        card.addView(divider())
+        val clearClip = rowHeader(
+            IconKind.RESET, tr("Clear clipboard history", "ক্লিপবোর্ড হিস্ট্রি মুছে ফেলো"),
+            tr("Delete all saved copies from this phone", "সংরক্ষিত সব কপি এই ফোন থেকে মুছে ফেলো"),
+            titleColor = red, iconColor = red
+        )
+        clearClip.isClickable = true
+        clearClip.foreground = ripple(0)
+        clearClip.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle(tr("Clear clipboard history?", "ক্লিপবোর্ড হিস্ট্রি মুছবে?"))
+                .setMessage(tr(
+                    "All saved copies will be deleted from this phone.",
+                    "সংরক্ষিত সব কপি এই ফোন থেকে মুছে যাবে।"))
+                .setNegativeButton(tr("Cancel", "বাতিল"), null)
+                .setPositiveButton(tr("Clear", "মুছে ফেলো")) { _, _ ->
+                    KbSettings.clearClipHistory(this)
+                }
+                .show()
+        }
+        card.addView(clearClip)
         parent.addView(card)
     }
 
@@ -489,9 +524,11 @@ class MainActivity : Activity() {
             Triple(IconKind.HASH, tr("Number row", "সংখ্যার সারি"),
                 tr("1–0 on top, long-press for ! @ # $ %", "উপরে ১–০, লং-প্রেসে ! @ # $ %")),
             Triple(IconKind.CLIPBOARD, tr("Clipboard", "ক্লিপবোর্ড"),
-                tr("Last 10 copies, kept only on this phone", "শেষ ১০টি কপি, শুধু এই ফোনেই থাকে")),
+                tr("Optional, off by default: last 10 copies, only on this phone",
+                    "ঐচ্ছিক, ডিফল্টে বন্ধ: শেষ ১০টি কপি, শুধু এই ফোনেই থাকে")),
             Triple(IconKind.MIC, tr("Voice typing", "ভয়েস টাইপিং"),
-                tr("Bangla/English via system voice input", "বাংলা/English — সিস্টেম ভয়েস ইনপুট")),
+                tr("Bangla/English via Android's speech service (may be online)",
+                    "বাংলা/English — Android-এর স্পিচ সার্ভিসে (অনলাইন হতে পারে)")),
             Triple(IconKind.LIST, tr("Spacebar swipe", "স্পেসবার সোয়াইপ"),
                 tr("Swipe the spacebar to move the cursor", "স্পেসবারে সোয়াইপ করলে কার্সর সরে")),
             Triple(IconKind.FEATHER, tr("Lightweight design", "হালকা ডিজাইন"),
@@ -514,10 +551,23 @@ class MainActivity : Activity() {
         privacy.addView(text(
             tr(
                 "No internet permission, no servers, no tracking. " +
-                    "Nothing you type ever leaves your phone.",
+                    "Nothing you type ever leaves your phone. Clipboard " +
+                    "history is off unless you turn it on, and then keeps " +
+                    "only your last 10 copied texts on this phone. " +
+                    "Voice typing is the one exception: recognition is " +
+                    "done by Android's speech service, not HalkaBoard, " +
+                    "and that service may process your voice online " +
+                    "under its own policy. HalkaBoard never records or " +
+                    "stores audio.",
                 "HalkaBoard-এর ইন্টারনেট পারমিশনই নেই। তুমি যা টাইপ করো " +
                     "তা ফোনের বাইরে কোথাও যায় না — কোনো সার্ভার নেই, " +
-                    "কোনো ট্র্যাকিং নেই।"
+                    "কোনো ট্র্যাকিং নেই। ক্লিপবোর্ড হিস্ট্রি তুমি চালু না " +
+                    "করলে বন্ধই থাকে; চালু করলে শেষ ১০টি কপি করা লেখা " +
+                    "শুধু এই ফোনেই থাকে। একমাত্র ব্যতিক্রম ভয়েস টাইপিং: " +
+                    "শনাক্তকরণ HalkaBoard করে না, Android-এর স্পিচ সার্ভিস " +
+                    "করে, এবং সেই সার্ভিস নিজের নীতি অনুযায়ী তোমার কণ্ঠ " +
+                    "অনলাইনে প্রসেস করতে পারে। HalkaBoard কখনো অডিও " +
+                    "রেকর্ড বা সংরক্ষণ করে না।"
             ),
             13.5f, textSecondary
         ).apply {

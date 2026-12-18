@@ -27,7 +27,10 @@ data class KbSettings(
     val doubleSpacePeriodOn: Boolean = true,
     val autoCapitalizeOn: Boolean = true,
     val toolbarOn: Boolean = true,
-    val clipboardOn: Boolean = true,
+    // Clipboard history is opt-in: off on a fresh install. An existing
+    // user's stored "clipboard_on" value is preserved by load() below
+    // (the key's presence means a value was persisted for them).
+    val clipboardOn: Boolean = false,
     val accentOverride: Int = 0, // 0 = theme accent
     val appBangla: Boolean = true // app UI language: true = Bangla, false = English
 ) {
@@ -97,7 +100,10 @@ data class KbSettings(
                 doubleSpacePeriodOn = p.safeBoolean("double_space_period_on", true, bad),
                 autoCapitalizeOn = p.safeBoolean("auto_capitalize_on", true, bad),
                 toolbarOn = p.safeBoolean("toolbar_on", true, bad),
-                clipboardOn = p.safeBoolean("clipboard_on", true, bad),
+                // Migration: absent key (fresh install, or reset) means
+                // clipboard history stays OFF until the user opts in;
+                // a present key keeps the existing user's choice.
+                clipboardOn = p.safeBoolean("clipboard_on", false, bad),
                 accentOverride = p.safeInt("accent", 0, bad),
                 appBangla = p.safeBoolean("app_bangla", true, bad)
             )
@@ -136,16 +142,30 @@ data class KbSettings(
                 .apply()
         }
 
+        /**
+         * Delete the stored clipboard history (content is never read
+         * or logged here). Called when the user turns clipboard
+         * history off or taps "clear history" in settings.
+         */
+        fun clearClipHistory(context: Context) {
+            try {
+                val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                if (p.contains("clip_history"))
+                    p.edit().remove("clip_history").apply()
+            } catch (_: Exception) { /* prefs unavailable: nothing to clear */ }
+        }
+
         fun reset(context: Context) {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             // Wrong-typed values are dropped, not preserved or crashed on.
             val recent = p.safeString("recent_emoji")
-            val clips = p.safeString("clip_history")
             val bangla = try { p.getBoolean("app_bangla", true) } catch (_: Exception) { true }
+            // Clipboard history is NOT preserved across a reset: reset
+            // returns clipboard history to its opt-in default (off),
+            // so the stored copies go with it.
             p.edit().clear().apply()
             val e = p.edit()
             if (recent != null) e.putString("recent_emoji", recent)
-            if (clips != null) e.putString("clip_history", clips)
             e.putBoolean("app_bangla", bangla)
             e.apply()
         }

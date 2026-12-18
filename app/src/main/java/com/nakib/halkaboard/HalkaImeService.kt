@@ -1,6 +1,7 @@
 package com.nakib.halkaboard
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -14,6 +15,7 @@ import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import android.widget.Toast
 import org.json.JSONArray
 import java.lang.ref.WeakReference
@@ -42,7 +44,15 @@ class HalkaImeService : InputMethodService(), KeyListener {
     // Weak: a recreated input view must not be kept alive by this
     // identity check after the system drops it.
     private var lastAppliedView: WeakReference<KeyboardView>? = null
-    private var sensitiveField = false // password field: no suggestions/clip learning
+    // Start sensitive: until the first editor is classified, nothing
+    // may read the clipboard or accept a voice result.
+    private var sensitiveField = true // password field: no suggestions/clip learning
+    // True only while the input view is actually showing for the
+    // current editor. Clipboard copies are collected only then, so a
+    // copy made in another app while the keyboard is hidden (e.g. a
+    // password copied from a password manager) is never harvested in
+    // the background; onStartInputView catches up on the next open.
+    private var inputViewShowing = false
     // Field the current voice request was launched from, so a result
     // can never land in a different (e.g. password) field.
     private var voiceOriginFieldKey: String? = null
@@ -98,7 +108,12 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     override fun onDestroy() {
+        inputViewShowing = false
+        sensitiveField = true
+        composing.clear()
+        clipHistory.clear()
         clipboardManager?.removePrimaryClipChangedListener(clipListener)
+        clipboardManager = null
         if (VoiceBridge.callback === voiceCallback) VoiceBridge.callback = null
         super.onDestroy()
     }
@@ -115,7 +130,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     private fun isSensitiveField(info: EditorInfo?): Boolean {
-        val inputType = info?.inputType ?: 0
+        // Unknown editor: treat as sensitive rather than risk reading
+        // text or collecting the clipboard for an unclassified field.
+        if (info == null) return true
+        val inputType = info.inputType
         val inputClass = inputType and InputType.TYPE_MASK_CLASS
         val variation = inputType and InputType.TYPE_MASK_VARIATION
         return (inputClass == InputType.TYPE_CLASS_NUMBER &&
@@ -139,11 +157,33 @@ class HalkaImeService : InputMethodService(), KeyListener {
         sensitiveField = isSensitiveField(info)
         currentNumericField = isNumericField(info)
         currentFieldKey = fieldKeyOf(info)
+        // The view is not showing for this editor yet: keep the
+        // clipboard gate closed until onStartInputView.
+        inputViewShowing = false
         // A non-restarting start is a new editor even when its
         // descriptor is identical to the previous field's (two numeric
         // fields in one app); a restart with a changed descriptor
         // (e.g. inputType mutated in place) is also a new layout.
-        if (!restarting || currentFieldKey != lastFieldKey) newInputPending = true
+        if (!restarting || currentFieldKey != lastFieldKey) {
+            newInputPending = true
+            // Drop every per-editor buffer NOW, not in
+            // onStartInputView: a voice result, clipboard change or
+            // key event arriving in between must never commit the
+            // previous field's composing word (or reuse its tracked
+            // selection) in this new editor. The old editor keeps
+            // whatever composing span it already shows; we simply
+            // stop owning it. A same-field restart keeps composing,
+            // as the editor may still hold that span.
+            composing.clear()
+            clearCurrentWord()
+            lastWasSpace = false
+            lastSuggestPrefix = null
+            lastBnPrefix = null
+            selectionStart = -1
+            selectionEnd = -1
+            keyboardView?.setComposingPreview("")
+            keyboardView?.setSuggestions(emptyList())
+        }
     }
 
     override fun onCreateInputView(): View {
@@ -171,6 +211,14 @@ class HalkaImeService : InputMethodService(), KeyListener {
         currentFieldKey = fieldKey
         // re-read settings every open so app changes apply live
         settings = KbSettings.load(this)
+        // Re-sync history from prefs on every open: if the user
+        // turned clipboard history off or cleared it in settings
+        // while this service stayed alive, the in-memory copy must
+        // not resurrect it in the panel or on the next save.
+        // (loadClipHistory also enforces the opt-in off state.)
+        loadClipHistory()
+        keyboardView?.setClipboardItems(clipHistory.toList())
+        inputViewShowing = true
         keyboardView?.applySettings(settings)
         if (Build.VERSION.SDK_INT >= 26 && settings.vibrationMs > 0) {
             buzzEffect = VibrationEffect.createOneShot(
@@ -228,7 +276,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         val pendingVoice = VoiceBridge.takePending()
         if (pendingVoice != null) {
             if (!sensitiveField) commitVoiceText(pendingVoice)
-            else voiceOriginFieldKey = null
+            else clearVoiceOrigin()
         }
         if (sensitiveField) keyboardView?.setSuggestions(emptyList())
         // seed current word from text before cursor so suggestions work
@@ -248,18 +296,32 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        inputViewShowing = false
         keyboardView?.dismissPopups()
         commitComposing()
         super.onFinishInputView(finishingInput)
     }
 
     override fun onFinishInput() {
+        // Commit into THIS editor while its connection is still the
+        // current one, then forget the editor entirely: no stale
+        // field key, selection or sensitivity flag may leak into
+        // whatever opens next. sensitiveField=true is the safe
+        // resting state (clipboard/voice gates stay shut).
         commitComposing()
         clearCurrentWord()
+        inputViewShowing = false
+        sensitiveField = true
+        currentNumericField = false
+        currentFieldKey = null
+        selectionStart = -1
+        selectionEnd = -1
+        lastWasSpace = false
         super.onFinishInput()
     }
 
     override fun onWindowHidden() {
+        inputViewShowing = false
         keyboardView?.dismissPopups()
         commitComposing()
         super.onWindowHidden()
@@ -350,8 +412,28 @@ class HalkaImeService : InputMethodService(), KeyListener {
         view.setAutoShift()
     }
 
-    // ---------- clipboard history (local only) ----------
+    // ---------- clipboard history (local only, opt-in) ----------
+    /**
+     * Clipboard history off means off: nothing kept in memory, nothing
+     * kept in prefs, nothing shown in the panel. Called on service
+     * start and on every keyboard open (settings are re-read there),
+     * so disabling it in the app also wipes history collected earlier
+     * — including history stored by older versions before the opt-in
+     * default existed. Stored content is removed, never read/logged.
+     */
+    private fun enforceClipboardPrivacy() {
+        if (settings.clipboardOn) return
+        clipHistory.clear()
+        KbSettings.clearClipHistory(this)
+        keyboardView?.setClipboardItems(emptyList())
+    }
+
     private fun loadClipHistory() {
+        clipHistory.clear()
+        if (!settings.clipboardOn) {
+            enforceClipboardPrivacy()
+            return
+        }
         val raw = try {
             getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE)
                 .getString("clip_history", null)
@@ -369,6 +451,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     private fun saveClipHistory() {
+        if (!settings.clipboardOn) {
+            enforceClipboardPrivacy()
+            return
+        }
         while (clipHistory.size > MAX_CLIP_HISTORY)
             clipHistory.removeAt(clipHistory.size - 1)
         val arr = JSONArray()
@@ -409,13 +495,22 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     private fun syncClipboard() {
-        if (!settings.clipboardOn || sensitiveField) return
+        // Collect only when the user opted in, the keyboard is showing
+        // for a classified non-sensitive field, and never in the
+        // background. Content is never logged.
+        if (!settings.clipboardOn || sensitiveField || !inputViewShowing) return
         try {
             val clip = clipboardManager?.primaryClip ?: return
             if (clip.itemCount == 0) return
-            // respect clips the source app marked sensitive (passwords)
-            val sensitive = clip.description?.extras
-                ?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+            // Respect clips the source app marked sensitive (e.g.
+            // passwords): ClipDescription.EXTRA_IS_SENSITIVE on
+            // API 33+, the same extras key by name before that.
+            val extras = clip.description?.extras
+            val sensitive = if (Build.VERSION.SDK_INT >= 33) {
+                extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+            } else {
+                extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
+            }
             if (sensitive) return
             val capped = cappedClipText(clip) ?: return
             if (capped.isBlank()) return
@@ -465,14 +560,24 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
     }
 
-    private fun commitComposing() {
+    /**
+     * Commit the composing word into [ic] — the connection the caller
+     * already captured for this editor, so a mid-call editor change
+     * can never redirect the text. The local buffer is cleared even
+     * when there is no connection (or the commit fails): keeping it
+     * would leak the previous field's word into the next field.
+     */
+    private fun commitComposing(ic: InputConnection? = currentInputConnection) {
         if (composing.isEmpty()) return
-        val ic = currentInputConnection ?: return
-        ic.commitText(RustCore.transliterateSafe(composing.toString()), 1)
+        val text = RustCore.transliterateSafe(composing.toString())
         composing.clear()
         lastBnPrefix = null
         keyboardView?.setComposingPreview("")
         keyboardView?.setSuggestions(emptyList())
+        if (ic == null) return
+        try {
+            if (!ic.commitText(text, 1)) ic.finishComposingText()
+        } catch (_: Exception) { /* editor gone: drop, never retry elsewhere */ }
     }
 
     // ---------- suggestions (English) ----------
@@ -506,7 +611,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         if (banglaMode && text.length == 1 && text[0].isDigit()) {
             // English digits from the number pad's script toggle /
             // quick row: commit directly, never through Avro composing
-            commitComposing()
+            commitComposing(ic)
             ic.commitText(text, 1)
             return
         }
@@ -514,7 +619,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
             (text[0] in "০১২৩৪৫৬৭৮৯" || text[0] == '।')) {
             // Bangla digits / dari from the number & punctuation keys:
             // commit directly, never through Avro composing
-            commitComposing()
+            commitComposing(ic)
             ic.commitText(text, 1)
             return
         }
@@ -535,12 +640,12 @@ class HalkaImeService : InputMethodService(), KeyListener {
             // fresh word, so transliteration stays bounded instead
             // of O(n^2) on one endless word. Normal words (< 64
             // roman chars) are unaffected.
-            if (composing.length >= MAX_COMPOSING_CHARS) commitComposing()
+            if (composing.length >= MAX_COMPOSING_CHARS) commitComposing(ic)
             composing.append(text)
             updateComposing()
             return
         }
-        commitComposing()
+        commitComposing(ic)
         ic.commitText(text, 1)
         if (!banglaMode) {
             if (sensitiveField) {
@@ -569,7 +674,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         lastWasSpace = false
         if (banglaMode && composing.isNotEmpty()) {
             composing.deleteCharAt(composing.length - 1)
-            commitComposing()
+            commitComposing(ic)
             ic.commitText(text, 1)
             return
         }
@@ -584,7 +689,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onSpace() {
         buzz()
         val ic = currentInputConnection ?: return
-        commitComposing()
+        commitComposing(ic)
         val now = System.currentTimeMillis()
         // Double-space -> period + space (dari + space in Bangla),
         // only right after a word/closing punctuation, never after
@@ -631,38 +736,128 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
     }
 
+    /**
+     * Delete the current selection, if any, without reading it when
+     * the tracked indices already prove one exists (the only safe way
+     * in a password field). Falls back to asking the editor on a
+     * fresh (non-repeat) press in a normal field, in case it never
+     * reported the selection. Returns true when a selection was
+     * deleted and backspace must not delete anything else.
+     */
+    private fun deleteSelectionIfAny(ic: InputConnection, repeat: Boolean): Boolean {
+        val lo = minOf(selectionStart, selectionEnd)
+        val hi = maxOf(selectionStart, selectionEnd)
+        if (lo >= 0 && hi > lo) {
+            try { ic.commitText("", 1) } catch (_: Exception) { /* editor gone */ }
+            selectionStart = lo
+            selectionEnd = lo
+            clearCurrentWord()
+            keyboardView?.setSuggestions(emptyList())
+            return true
+        }
+        if (!repeat && !sensitiveField) {
+            val selected = try { ic.getSelectedText(0) } catch (_: Exception) { null }
+            if (!selected.isNullOrEmpty()) {
+                try { ic.commitText("", 1) } catch (_: Exception) { /* editor gone */ }
+                clearCurrentWord()
+                keyboardView?.setSuggestions(emptyList())
+                return true
+            }
+        }
+        return false
+    }
+
+    /** One hardware-style DEL press; the editor applies its own
+     *  grapheme rules. Used where reading text is forbidden
+     *  (password fields) or the editor refused a direct delete. */
+    private fun sendDeleteKey(ic: InputConnection) {
+        val now = SystemClock.uptimeMillis()
+        try {
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_DEL, 0))
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_DEL, 0))
+        } catch (_: Exception) { /* editor gone */ }
+    }
+
+    /**
+     * Delete exactly one grapheme cluster before the cursor: a Bangla
+     * conjunct (ক্ষ), a vowel sign (কি), an emoji with skin tone /
+     * variation selector, a ZWJ family, or a flag pair all go in one
+     * press, never half a surrogate pair or a dangling combining mark.
+     *
+     * Reads only a small window before the cursor (64 UTF-16 units,
+     * widened x4 up to 1024 only when the cluster touches the window
+     * start, i.e. a very long ZWJ/Indic sequence). In a password field
+     * the text is never read at all: a DEL key event lets the editor
+     * delete one grapheme itself. Editors that cannot report text
+     * fall back to deleteSurroundingTextInCodePoints (API 24+; minSdk
+     * is 29), which at least never splits a surrogate pair.
+     */
+    private fun deleteOneGrapheme(ic: InputConnection) {
+        if (sensitiveField) {
+            sendDeleteKey(ic)
+            clearCurrentWord()
+            return
+        }
+        var window = 64
+        while (true) {
+            val before = try {
+                ic.getTextBeforeCursor(window, 0)
+            } catch (_: Exception) { null }
+            if (before.isNullOrEmpty()) {
+                // No readable text (cursor at start, or an editor that
+                // does not implement getTextBeforeCursor): delete one
+                // code point rather than one UTF-16 unit.
+                val ok = try {
+                    ic.deleteSurroundingTextInCodePoints(1, 0)
+                } catch (_: Exception) { false }
+                if (!ok) sendDeleteKey(ic)
+                clearCurrentWord()
+                keyboardView?.setSuggestions(emptyList())
+                return
+            }
+            val start = GraphemeDelete.lastGraphemeStart(before)
+            if (start == 0 && before.length >= window && window < 1024) {
+                window *= 4
+                continue
+            }
+            val deleted = before.subSequence(start, before.length)
+            val ok = try {
+                ic.deleteSurroundingText(before.length - start, 0)
+            } catch (_: Exception) { false }
+            if (!ok) sendDeleteKey(ic)
+            // Keep the English suggestion word in sync only when the
+            // deleted cluster is the single letter it tracked; any
+            // other cluster (emoji, Bangla, punctuation) ends the
+            // tracked word. onUpdateSelection reseeds it if needed.
+            if (deleted.length == 1 && deleted[0].isLetter() &&
+                currentWord.isNotEmpty() &&
+                currentWord[currentWord.length - 1] ==
+                    deleted[0].lowercaseChar()) {
+                currentWord.deleteCharAt(currentWord.length - 1)
+                updateSuggestions()
+            } else if (currentWord.isNotEmpty()) {
+                clearCurrentWord()
+                keyboardView?.setSuggestions(emptyList())
+            }
+            return
+        }
+    }
+
     override fun onBackspace(repeat: Boolean) {
         if (!repeat) buzz()
         lastWasSpace = false
         val ic = currentInputConnection ?: return
         if (composing.isNotEmpty()) {
+            // Composing holds roman keystrokes only (ASCII), so one
+            // char here is exactly one keystroke back.
             composing.deleteCharAt(composing.length - 1)
             updateComposing()
             return
         }
-        if (!repeat && sensitiveField) {
-            // Delete a selection without reading the selected password:
-            // tracked indices only, empty commit clears the selection.
-            if (selectionStart >= 0 && selectionEnd > selectionStart) {
-                ic.commitText("", 1)
-                selectionEnd = selectionStart
-                clearCurrentWord()
-                return
-            }
-        } else if (!repeat) {
-            val selected = ic.getSelectedText(0)
-            if (!selected.isNullOrEmpty()) {
-                ic.commitText("", 1)
-                clearCurrentWord()
-                keyboardView?.setSuggestions(emptyList())
-                return
-            }
-        }
-        ic.deleteSurroundingText(1, 0)
-        if (currentWord.isNotEmpty()) {
-            currentWord.deleteCharAt(currentWord.length - 1)
-            updateSuggestions()
-        }
+        if (deleteSelectionIfAny(ic, repeat)) return
+        deleteOneGrapheme(ic)
     }
 
     override fun onBackspaceWord() {
@@ -673,26 +868,43 @@ class HalkaImeService : InputMethodService(), KeyListener {
             updateComposing()
             return
         }
+        if (deleteSelectionIfAny(ic, repeat = false)) return
         if (sensitiveField) {
             // Word-delete without reading the password: Ctrl+Backspace
             // lets the editor decide the word boundary. Editors that
-            // ignore the modifier delete one char, which is still safe.
+            // ignore the modifier delete one grapheme, still safe.
             val now = SystemClock.uptimeMillis()
-            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
-                KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
-            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP,
-                KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
+            try {
+                ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                    KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
+                ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP,
+                    KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
+            } catch (_: Exception) { /* editor gone */ }
             clearCurrentWord()
             return
         }
-        val before = ic.getTextBeforeCursor(64, 0) ?: return
-        if (before.isEmpty()) return
-        var i = before.length
-        while (i > 0 && before[i - 1].isWhitespace()) i--
-        while (i > 0 && !before[i - 1].isWhitespace()) i--
-        ic.deleteSurroundingText(before.length - i, 0)
-        clearCurrentWord()
-        keyboardView?.setSuggestions(emptyList())
+        // Widen the window when the word runs past it, so a long word
+        // is deleted whole instead of in 64-char bites (bounded).
+        var window = 64
+        while (true) {
+            val before = try {
+                ic.getTextBeforeCursor(window, 0)
+            } catch (_: Exception) { null } ?: return
+            if (before.isEmpty()) return
+            var i = before.length
+            while (i > 0 && before[i - 1].isWhitespace()) i--
+            while (i > 0 && !before[i - 1].isWhitespace()) i--
+            if (i == 0 && before.length >= window && window < 1024) {
+                window *= 4
+                continue
+            }
+            try {
+                ic.deleteSurroundingText(before.length - i, 0)
+            } catch (_: Exception) { /* editor gone */ }
+            clearCurrentWord()
+            keyboardView?.setSuggestions(emptyList())
+            return
+        }
     }
 
     override fun onSuggestion(word: String) {
@@ -777,6 +989,9 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
         commitComposing()
         voiceOriginFieldKey = currentFieldKey
+        // Mirror the origin in VoiceBridge so the check survives a
+        // service recreation while the recognizer is open.
+        VoiceBridge.originFieldKey = currentFieldKey
         try {
             startActivity(Intent(this, VoiceInputActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -784,7 +999,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                     if (banglaMode) "bn-BD" else "en-US")
                 .putExtra(VoiceInputActivity.EXTRA_BANGLA, banglaMode))
         } catch (_: Exception) {
-            voiceOriginFieldKey = null
+            clearVoiceOrigin()
             Toast.makeText(this,
                 if (banglaMode) "ভয়েস ইনপুট পাওয়া যাচ্ছে না"
                 else "Voice input is not available",
@@ -792,30 +1007,41 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
     }
 
+    private fun clearVoiceOrigin() {
+        voiceOriginFieldKey = null
+        VoiceBridge.originFieldKey = null
+    }
+
     private fun commitVoiceText(text: String) {
         // A result dictated for one field must never land in another,
         // and never in a password field (M1). Drop it instead of
-        // parking it for some later field.
+        // parking it for some later field. The origin is read from
+        // VoiceBridge too, so a service recreated mid-recognition
+        // still knows which field dictated this.
         if (sensitiveField) {
-            voiceOriginFieldKey = null
+            clearVoiceOrigin()
             return
         }
-        val origin = voiceOriginFieldKey
+        val origin = voiceOriginFieldKey ?: VoiceBridge.originFieldKey
         if (origin != null && origin != currentFieldKey) {
-            voiceOriginFieldKey = null
+            clearVoiceOrigin()
             return
         }
         val ic = currentInputConnection
         if (ic == null) {
             // Park with a timestamp; onStartInputView drops it if it
-            // has gone stale by the time a field is ready (M10).
+            // has gone stale by the time a field is ready (M10). The
+            // origin stays set so the parked result is still checked
+            // against the field that eventually opens.
             VoiceBridge.park(text)
             return
         }
-        voiceOriginFieldKey = null
-        commitComposing()
+        clearVoiceOrigin()
+        commitComposing(ic)
         lastWasSpace = false
-        ic.commitText(if (text.endsWith(" ")) text else "$text ", 1)
+        try {
+            ic.commitText(if (text.endsWith(" ")) text else "$text ", 1)
+        } catch (_: Exception) { /* editor gone: drop the result */ }
         clearCurrentWord()
         keyboardView?.setSuggestions(emptyList())
         maybeAutoCapitalize()
@@ -823,6 +1049,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     // ---------- clipboard panel ----------
     override fun onClipboardOpen() {
+        // Pick up an external clear/disable before showing anything.
+        settings = KbSettings.load(this)
+        keyboardView?.applySettings(settings)
+        loadClipHistory()
         syncClipboard()
         keyboardView?.setClipboardItems(clipHistory.toList())
     }
@@ -830,7 +1060,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onClipboardPaste(text: String) {
         buzz()
         val ic = currentInputConnection ?: return
-        commitComposing()
+        commitComposing(ic)
         lastWasSpace = false
         ic.commitText(text, 1)
         clearCurrentWord()
@@ -851,8 +1081,28 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     // ---------- spacebar swipe ----------
+    override fun onCursorMoveTracked(steps: Int, removeSpace: Boolean,
+                                     outcome: CursorMoveOutcome) {
+        // The DPAD delta cannot be measured reliably here:
+        // sendKeyEvent selection updates arrive asynchronously via
+        // onUpdateSelection, and reading the editor text to measure
+        // would break password-field privacy. So known stays false
+        // (view reverses issued steps, consistency-gated) — but
+        // whether the touch-down space was really deleted IS known
+        // exactly, and the view honours that report on its own.
+        outcome.known = false
+        outcome.actualDelta = steps
+        outcome.spaceRemoved = cursorMove(steps, removeSpace)
+    }
+
     override fun onCursorMove(steps: Int, removeSpace: Boolean) {
-        val ic = currentInputConnection ?: return
+        cursorMove(steps, removeSpace)
+    }
+
+    /** Returns true iff the touch-down space was actually deleted. */
+    private fun cursorMove(steps: Int, removeSpace: Boolean): Boolean {
+        val ic = currentInputConnection ?: return false
+        var removed = false
         if (removeSpace) {
             // Take back the space committed on touch-down — but only
             // if it really landed: some fields (e.g. numeric) reject
@@ -861,7 +1111,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
             // space (if accepted) simply stays and the cursor moves.
             if (!sensitiveField &&
                 ic.getTextBeforeCursor(1, 0)?.toString() == " ") {
-                ic.deleteSurroundingText(1, 0)
+                removed = ic.deleteSurroundingText(1, 0)
             }
             lastWasSpace = false
         }
@@ -871,6 +1121,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
         }
+        return removed
     }
 
     private companion object {
@@ -878,4 +1129,158 @@ class HalkaImeService : InputMethodService(), KeyListener {
         const val MAX_CLIP_CHARS = 2000
         const val MAX_COMPOSING_CHARS = 64
     }
+}
+
+/**
+ * Pure grapheme-cluster boundary logic for backspace (no Android
+ * types, so it is unit-testable on the JVM — see
+ * app/src/test/.../GraphemeDeleteTest.kt).
+ *
+ * Why not java.text.BreakIterator? Its character instance follows
+ * Unicode text segmentation only as far as the platform ICU version
+ * does: ZWJ emoji sequences and regional-indicator flag pairs are
+ * split by older ICU data, which would leave half a family/flag
+ * behind. This small backward scan implements the extended grapheme
+ * rules that matter for a keyboard deterministically, with no
+ * dependency and two bounded IntArrays per press:
+ *  - combining/spacing marks (Mn/Mc/Me) join their base: কি, বাংলা
+ *  - Indic virama/linker joins the consonant before it, so a whole
+ *    conjunct goes at once: ক্ষ, স্ত্রী
+ *  - ZWJ joins both sides (👨‍👩‍👧‍👦, ক্‍ষ); ZWNJ joins only what
+ *    precedes it, so ক্‌ + ষ stays two clusters as intended
+ *  - emoji skin tones, variation selectors, tag characters and the
+ *    keycap mark join their base: 👍🏽, ❤️, 1️⃣
+ *  - regional indicators pair up: 🇧🇩 (a lone third indicator is its
+ *    own cluster)
+ *  - CR LF is one cluster; Hangul jamo sequences stay together
+ */
+internal object GraphemeDelete {
+
+    private const val ZWJ = 0x200D
+    private const val ZWNJ = 0x200C
+
+    // Indic virama / linker code points: no break after these, so
+    // the consonant before the virama belongs to the same cluster
+    // as the consonant after it. (The virama itself is a combining
+    // mark and joins its own base via the mark rule.)
+    private val VIRAMAS = intArrayOf(
+        0x094D, // Devanagari
+        0x09CD, // Bengali
+        0x0A4D, // Gurmukhi
+        0x0ACD, // Gujarati
+        0x0B4D, // Oriya
+        0x0BCD, // Tamil
+        0x0C4D, // Telugu
+        0x0CCD, // Kannada
+        0x0D4D, // Malayalam
+        0x0DCA, // Sinhala
+        0x1039, // Myanmar
+        0x17D2, // Khmer coeng
+        0x1B45, // Balinese adeg adeg
+        0xA98B, // Javanese pangkon
+        0xA9C0, // Myanmar (extended)
+        0xAAF6  // Meetei Mayek virama
+    )
+
+    private fun isRegionalIndicator(cp: Int): Boolean =
+        cp in 0x1F1E6..0x1F1FF
+
+    /** Code points that never start a cluster: they join the base
+     *  before them. */
+    private fun joinsPrevious(cp: Int): Boolean {
+        if (cp == ZWJ || cp == ZWNJ) return true
+        if (cp in 0xFE00..0xFE0F) return true        // variation selectors
+        if (cp in 0xE0100..0xE01EF) return true      // variation selectors suppl.
+        if (cp in 0x1F3FB..0x1F3FF) return true      // emoji skin tones
+        if (cp in 0xE0020..0xE007F) return true      // tag characters
+        if (cp == 0xFF9E || cp == 0xFF9F) return true // halfwidth voiced marks
+        val type = Character.getType(cp)
+        return type == Character.NON_SPACING_MARK.toInt() ||
+            type == Character.COMBINING_SPACING_MARK.toInt() ||
+            type == Character.ENCLOSING_MARK.toInt() // incl. keycap U+20E3
+    }
+
+    private fun isVirama(cp: Int): Boolean {
+        for (v in VIRAMAS) if (v == cp) return true
+        return false
+    }
+
+    // Hangul jamo classes (GB6-GB8), kept minimal.
+    private fun hangulClass(cp: Int): Int = when (cp) {
+        in 0x1100..0x115F, in 0xA960..0xA97C -> 1 // L
+        in 0x1160..0x11A7, in 0xD7B0..0xD7C6 -> 2 // V
+        in 0x11A8..0x11FF, in 0xD7FB..0xD7FF -> 3 // T
+        in 0xAC00..0xD7A3 -> if ((cp - 0xAC00) % 28 == 0) 4 else 5 // LV / LVT
+        else -> 0
+    }
+
+    private fun hangulJoins(prev: Int, cur: Int): Boolean {
+        val p = hangulClass(prev)
+        val c = hangulClass(cur)
+        if (p == 0 || c == 0) return false
+        return (p == 1 && (c == 1 || c == 2 || c == 4 || c == 5)) ||
+            ((p == 4 || p == 2) && (c == 2 || c == 3)) ||
+            ((p == 5 || p == 3) && c == 3)
+    }
+
+    /**
+     * UTF-16 index where the last grapheme cluster of [text] starts,
+     * or text.length when [text] is empty. The cluster length in
+     * UTF-16 units is `text.length - lastGraphemeStart(text)`, which
+     * is exactly what deleteSurroundingText expects.
+     */
+    fun lastGraphemeStart(text: CharSequence): Int {
+        val len = text.length
+        if (len == 0) return 0
+        // Decode code points with their UTF-16 offsets. The caller
+        // passes a bounded window, so these arrays stay tiny.
+        val cps = IntArray(len)
+        val offsets = IntArray(len)
+        var count = 0
+        var i = 0
+        while (i < len) {
+            val cp = Character.codePointAt(text, i)
+            cps[count] = cp
+            offsets[count] = i
+            count++
+            i += Character.charCount(cp)
+        }
+        var start = count - 1
+        // CR LF is a single cluster.
+        if (cps[start] == 0x0A && start > 0 && cps[start - 1] == 0x0D) {
+            return offsets[start - 1]
+        }
+        // Regional indicators pair from the start of the run: an even
+        // run ends in a pair, an odd run ends in a lone indicator.
+        if (isRegionalIndicator(cps[start])) {
+            var run = 0
+            var j = start
+            while (j >= 0 && isRegionalIndicator(cps[j])) {
+                run++
+                j--
+            }
+            if (run % 2 == 0) start -= 1
+            // A flag can still be glued to what precedes it by ZWJ;
+            // fall through to the general scan from the pair start.
+            if (start == 0 || cps[start - 1] != ZWJ) return offsets[start]
+        }
+        // General backward scan: keep extending the cluster leftwards
+        // while a no-break rule applies between prev and the current
+        // cluster head.
+        while (start > 0) {
+            val head = cps[start]
+            val prev = cps[start - 1]
+            val join = joinsPrevious(head) || // mark/modifier/ZWJ head
+                prev == ZWJ ||               // ZWJ sequence: 👨‍👩
+                isVirama(prev) ||            // conjunct: ক + ্ + ষ
+                hangulJoins(prev, head)
+            if (!join) break
+            start--
+        }
+        return offsets[start]
+    }
+
+    /** [text] with its last grapheme cluster removed (test helper). */
+    fun deleteLastGrapheme(text: String): String =
+        text.substring(0, lastGraphemeStart(text))
 }

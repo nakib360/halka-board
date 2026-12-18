@@ -21,6 +21,13 @@ object VoiceBridge {
     var pendingText: String? = null
         private set
     private var pendingAtMs = 0L
+    /**
+     * Field the current voice request was launched from, kept here
+     * (not only in the IME service) so the origin check still works
+     * if the service is recreated while the recognizer is open.
+     * In-memory only; cleared by the service on every terminal path.
+     */
+    var originFieldKey: String? = null
 
     /** How long a parked result stays committable. */
     const val PENDING_TTL_MS = 60_000L
@@ -56,6 +63,13 @@ object VoiceBridge {
  * recognizer (RecognizerIntent) and hands the result back through
  * [VoiceBridge]. No RECORD_AUDIO / INTERNET permission is needed —
  * the recognizer app does the listening under its own permissions.
+ *
+ * Privacy: recognition is performed by Android's speech service /
+ * the recognizer app the system chooses, NOT by HalkaBoard, and it
+ * may process the audio online under that service's own policy.
+ * HalkaBoard never records, stores or transmits audio, and must
+ * never claim voice typing is offline. This is disclosed to the
+ * user in MainActivity's About/Privacy section (EN + Bangla).
  */
 class VoiceInputActivity : Activity() {
 
