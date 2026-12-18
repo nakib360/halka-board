@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.0.0</strong> · APK ~329 KB · Android 10+ (minSdk 29) · arm64
+  <strong>Version 1.0.0</strong> · APK ~337 KB · Android 10+ (minSdk 29) · arm64
 </p>
 
 ## Why HalkaBoard?
@@ -19,7 +19,7 @@ On low-RAM phones (e.g. Realme C11, 2 GB), mainstream keyboards are often
 killed by the system and fail to open. HalkaBoard is designed to stay tiny
 and leak-free so it always opens and never grows in the background:
 
-- **~329 KB APK** — R8-minified, single arm64 native library
+- **~337 KB APK** — R8-minified, single arm64 native library
 - **Rust core** — transliteration and suggestions run in a small native
   library with near-zero per-keypress allocation
 - **One Canvas-drawn view** — no Compose, no WebView, no AndroidX
@@ -93,12 +93,12 @@ and leak-free so it always opens and never grows in the background:
 
 Prerequisites: JDK 17, Android SDK (platform 34, build-tools 34.0.0,
 NDK 26.3.11579264), Rust (stable) with the `aarch64-linux-android`
-target, Kotlin compiler 1.9.24 (manual pipeline) — or Gradle 8.7
-(AGP 8.5.2; generate the wrapper once with
-`gradle wrapper --gradle-version 8.7` if you want `./gradlew`). The manual scripts are
-Linux-oriented; on Windows use the Gradle/Android Studio path.
-A CI workflow definition is kept in `.github/workflows/ci.yml`
-(Rust fmt/clippy/tests + Android unit-test/debug-APK build).
+target, Kotlin compiler 1.9.24 (manual pipeline) — or the Gradle
+wrapper (`./gradlew`, Gradle 8.7, AGP 8.5.2; `gradlew.bat` on
+Windows). The manual scripts are Linux-oriented; on Windows use the
+Gradle/Android Studio path.
+CI (`.github/workflows/ci.yml`) runs Rust fmt/clippy/tests and the
+Android unit tests + debug APK build.
 
 ```sh
 export HALKABOARD_KEYSTORE_PASSWORD='<your keystore password>'
