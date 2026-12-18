@@ -1,18 +1,23 @@
 package com.nakib.halkaboard
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.inputmethodservice.InputMethodService
+import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.text.Html
 import android.text.InputType
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import org.json.JSONArray
+import java.io.InputStreamReader
 
 /**
  * HalkaBoard IME service. Thin Kotlin layer over the Rust core.
@@ -25,10 +30,28 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     private var keyboardView: KeyboardView? = null
     private var banglaMode = false
-    // Field identity for auto-pad: manual ABC/123 switch is respected
-    // until the user moves to a different field.
+    // Field identity for auto-pad: a manual ABC/123/emoji switch is
+    // respected while the same editor session continues, and the base
+    // layout is re-applied for a genuinely new field. [newInputPending]
+    // comes from onStartInput: two fields in one app can carry identical
+    // EditorInfo descriptors, so the descriptor alone cannot tell them
+    // apart, but a non-restarting onStartInput always means a new editor.
     private var lastFieldKey: String? = null
+    private var currentFieldKey: String? = null
+    private var currentNumericField = false
+    private var newInputPending = true
+    private var lastAppliedView: KeyboardView? = null
     private var sensitiveField = false // password field: no suggestions/clip learning
+    // Field the current voice request was launched from, so a result
+    // can never land in a different (e.g. password) field.
+    private var voiceOriginFieldKey: String? = null
+    // Last known selection (indices only, never the text itself), so
+    // backspace in a password field need not read the selected text.
+    private var selectionStart = -1
+    private var selectionEnd = -1
+    // True when maybeAutoCapitalize armed the one-shot shift; used to
+    // tell a stale auto-shift from a manual one on a field change.
+    private var autoShiftArmed = false
     private val composing = StringBuilder() // roman letters in Bangla mode
     private val currentWord = StringBuilder() // english word for suggestions
     private var vibrator: Vibrator? = null
@@ -75,17 +98,72 @@ class HalkaImeService : InputMethodService(), KeyListener {
         super.onDestroy()
     }
 
+    // ---------- editor classification ----------
+    // Computed before anything that reads the clipboard, commits voice
+    // text, seeds suggestions or auto-capitalizes, so a stale flag from
+    // the previous field can never leak into a password field (M1).
+    private fun isNumericField(info: EditorInfo?): Boolean {
+        val inputClass = (info?.inputType ?: 0) and InputType.TYPE_MASK_CLASS
+        return inputClass == InputType.TYPE_CLASS_NUMBER ||
+            inputClass == InputType.TYPE_CLASS_PHONE ||
+            inputClass == InputType.TYPE_CLASS_DATETIME
+    }
+
+    private fun isSensitiveField(info: EditorInfo?): Boolean {
+        val inputType = info?.inputType ?: 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        return (inputClass == InputType.TYPE_CLASS_NUMBER &&
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD) ||
+            (inputClass == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD))
+    }
+
+    private fun fieldKeyOf(info: EditorInfo?): String = listOf(
+        info?.packageName, info?.fieldId, info?.fieldName,
+        info?.inputType, info?.imeOptions, info?.privateImeOptions,
+        info?.hintText, info?.label
+    ).joinToString("|")
+
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        // Classify immediately: a clipboard change or voice result can
+        // arrive between here and onStartInputView.
+        sensitiveField = isSensitiveField(info)
+        currentNumericField = isNumericField(info)
+        currentFieldKey = fieldKeyOf(info)
+        // A non-restarting start is a new editor even when its
+        // descriptor is identical to the previous field's (two numeric
+        // fields in one app); a restart with a changed descriptor
+        // (e.g. inputType mutated in place) is also a new layout.
+        if (!restarting || currentFieldKey != lastFieldKey) newInputPending = true
+    }
+
     override fun onCreateInputView(): View {
         val view = KeyboardView(this)
         view.listener = this
         if (banglaMode) view.setBanglaMode(true)
         view.setClipboardItems(clipHistory.toList())
+        // A recreated view starts in ALPHA; if the current field is
+        // numeric, open straight on the pad instead of flashing letters
+        // (onStartInputView re-checks with fresh settings).
+        if (currentNumericField && settings.autoNumberPadOn)
+            view.setMode(KbMode.NUMPAD)
         keyboardView = view
         return view
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        // M1: classify this field FIRST, before clipboard sync, pending
+        // voice commit, suggestion seeding or auto-capitalize below.
+        val numericField = isNumericField(info)
+        sensitiveField = isSensitiveField(info)
+        currentNumericField = numericField
+        val fieldKey = fieldKeyOf(info)
+        currentFieldKey = fieldKey
         // re-read settings every open so app changes apply live
         settings = KbSettings.load(this)
         keyboardView?.applySettings(settings)
@@ -98,51 +176,58 @@ class HalkaImeService : InputMethodService(), KeyListener {
         lastWasSpace = false
         lastSuggestPrefix = null
         lastBnPrefix = null
+        selectionStart = -1
+        selectionEnd = -1
         keyboardView?.setSuggestions(emptyList())
         keyboardView?.setComposingPreview("")
-        // catch copies made while the keyboard was hidden (Android 10+
-        // only lets the focused IME read the clipboard), and any voice
-        // result that arrived while we had no input connection
-        syncClipboard()
-        VoiceBridge.pendingText?.let {
-            VoiceBridge.pendingText = null
-            commitVoiceText(it)
-        }
         // adaptive enter key: Search/Go/Send/Done/Next/Enter per editor
         val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
         val noEnterAction = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
         keyboardView?.setEnterAction(if (noEnterAction) EditorInfo.IME_ACTION_NONE else action)
         // Auto-select layout by field type: number (incl. numeric
         // password), phone and datetime fields open the number pad;
-        // text fields (incl. text password) get letters. A manual
-        // ABC/123 switch is respected until the field changes.
-        val inputType = info?.inputType ?: 0
-        val inputClass = inputType and InputType.TYPE_MASK_CLASS
-        val variation = inputType and InputType.TYPE_MASK_VARIATION
-        val numericField = inputClass == InputType.TYPE_CLASS_NUMBER ||
-            inputClass == InputType.TYPE_CLASS_PHONE ||
-            inputClass == InputType.TYPE_CLASS_DATETIME
-        sensitiveField = numericField &&
-            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD ||
-            inputClass == InputType.TYPE_CLASS_TEXT && (
-                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
-                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
-        val fieldKey = listOf(
-            info?.packageName, info?.fieldId, inputType, info?.imeOptions,
-            info?.hintText, info?.label
-        ).joinToString("|")
-        if (fieldKey != lastFieldKey) {
-            lastFieldKey = fieldKey
-            if (numericField && settings.autoNumberPadOn) {
-                if (keyboardView?.mode != KbMode.NUMPAD)
-                    keyboardView?.setMode(KbMode.NUMPAD)
-            } else if (keyboardView?.mode == KbMode.NUMPAD) {
-                keyboardView?.setMode(KbMode.ALPHA)
-            }
+        // text fields (incl. text password) get letters. The pad is
+        // otherwise reachable only from the toolbar 123 key; ?123 opens
+        // symbols only (handled in KeyboardView).
+        // A new field always lands on its base layout, whatever mode
+        // the previous field was left in (emoji/clipboard/symbols/pad),
+        // while the same editor session keeps the user's manual mode.
+        val view = keyboardView
+        val viewRecreated = view != null && view !== lastAppliedView
+        val newField = newInputPending || fieldKey != lastFieldKey ||
+            viewRecreated || lastFieldKey == null
+        if (newField) {
+            val target = if (numericField && settings.autoNumberPadOn)
+                KbMode.NUMPAD else KbMode.ALPHA
+            if (view != null && view.mode != target) view.setMode(target)
+            // M11: shift state from the previous field (one-shot
+            // auto-shift or caps lock) must not leak into this field;
+            // maybeAutoCapitalize below re-arms it if appropriate.
+            view?.resetShiftState()
+            autoShiftArmed = false
+        } else if (!numericField && view?.mode == KbMode.NUMPAD) {
+            // Same session but the field stopped being numeric.
+            view.setMode(KbMode.ALPHA)
+        }
+        lastFieldKey = fieldKey
+        if (view != null) lastAppliedView = view
+        newInputPending = false
+        // Catch copies made while the keyboard was hidden (Android 10+
+        // only lets the focused IME read the clipboard) — never in a
+        // password field, where the current clip may be the password.
+        if (!sensitiveField) syncClipboard()
+        // Voice result parked while we had no input connection: commit
+        // only if still fresh (M10), not into a password field, and
+        // only into the field it was dictated for. takePending()
+        // always clears, so a stale/sensitive result is dropped.
+        val pendingVoice = VoiceBridge.takePending()
+        if (pendingVoice != null) {
+            if (!sensitiveField) commitVoiceText(pendingVoice)
+            else voiceOriginFieldKey = null
         }
         if (sensitiveField) keyboardView?.setSuggestions(emptyList())
-        // seed current word from text before cursor so suggestions work mid-word
+        // seed current word from text before cursor so suggestions work
+        // mid-word — never read text before the cursor in a password field
         if (!banglaMode && !sensitiveField) {
             val before = currentInputConnection?.getTextBeforeCursor(32, 0)
             if (!before.isNullOrEmpty()) {
@@ -154,7 +239,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 }
             }
         }
-        if (currentWord.isEmpty()) maybeAutoCapitalize()
+        if (currentWord.isEmpty() && !sensitiveField) maybeAutoCapitalize()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -187,6 +272,14 @@ class HalkaImeService : InputMethodService(), KeyListener {
             (newSelStart != candidatesEnd || newSelEnd != candidatesEnd)) {
             commitComposing()
         }
+        selectionStart = newSelStart
+        selectionEnd = newSelEnd
+        // M5: in a password/sensitive field never read the text before
+        // the cursor and skip the suggestion reseeding IPC entirely.
+        if (sensitiveField) {
+            if (currentWord.isNotEmpty()) currentWord.clear()
+            return
+        }
         if (composing.isEmpty() && !banglaMode) {
             // reseed suggestion word after cursor jump
             val before = currentInputConnection?.getTextBeforeCursor(32, 0)
@@ -214,7 +307,8 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     // ---------- auto-capitalize (English) ----------
     private fun maybeAutoCapitalize() {
-        if (banglaMode || !settings.autoCapitalizeOn) return
+        // Never read text before the cursor in a password field.
+        if (sensitiveField || banglaMode || !settings.autoCapitalizeOn) return
         val type = currentInputEditorInfo?.inputType ?: return
         if (type and InputType.TYPE_MASK_CLASS != InputType.TYPE_CLASS_TEXT) return
         when (type and InputType.TYPE_MASK_VARIATION) {
@@ -228,35 +322,103 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
         val before = currentInputConnection?.getTextBeforeCursor(4, 0)?.toString() ?: return
         if (before.isEmpty() || before.endsWith("\n")) {
-            keyboardView?.setAutoShift()
+            armAutoShift()
             return
         }
         if (!before.endsWith(" ")) return
         // sentence end, allowing closing quotes/brackets: . " ' ” ’ ) ] }
         var i = before.length - 2
         while (i >= 0 && before[i] in "\"'”’)]}") i--
-        if (i >= 0 && before[i] in ".!?…।") keyboardView?.setAutoShift()
+        if (i >= 0 && before[i] in ".!?…।") armAutoShift()
+    }
+
+    private fun armAutoShift() {
+        val view = keyboardView ?: return
+        // Only claim ownership when we actually armed it (setAutoShift
+        // is a no-op over a manual shift / caps lock).
+        if (view.shiftState == 0) autoShiftArmed = true
+        view.setAutoShift()
     }
 
     // ---------- clipboard history (local only) ----------
     private fun loadClipHistory() {
-        val raw = getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE)
-            .getString("clip_history", null) ?: return
+        val raw = try {
+            getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE)
+                .getString("clip_history", null)
+        } catch (_: Exception) { null } ?: return
         try {
             val arr = JSONArray(raw)
-            for (i in 0 until minOf(arr.length(), 10)) {
-                val s = arr.optString(i)
-                if (s.isNotEmpty()) clipHistory.add(s)
+            for (i in 0 until arr.length()) {
+                if (clipHistory.size >= MAX_CLIP_HISTORY) break
+                // Enforce the cap on load too: old/corrupt entries must
+                // not resurrect an oversized history.
+                val s = arr.optString(i).take(MAX_CLIP_CHARS)
+                if (s.isNotEmpty() && s !in clipHistory) clipHistory.add(s)
             }
         } catch (_: Exception) { /* corrupt history: start fresh */ }
     }
 
     private fun saveClipHistory() {
+        while (clipHistory.size > MAX_CLIP_HISTORY)
+            clipHistory.removeAt(clipHistory.size - 1)
         val arr = JSONArray()
-        for (s in clipHistory) arr.put(s)
+        for (s in clipHistory) arr.put(s.take(MAX_CLIP_CHARS))
         getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE).edit()
             .putString("clip_history", arr.toString()).apply()
         keyboardView?.setClipboardItems(clipHistory.toList())
+    }
+
+    /**
+     * First [MAX_CLIP_CHARS] chars of a clip, capped BEFORE any full
+     * copy/coerce: plain text is sub-sequenced in place (no whole-clip
+     * toString), HTML is sliced before parsing, and a URI clip is
+     * streamed only up to the cap instead of coerceToText() loading
+     * the whole document. (The ClipData parcel itself is delivered by
+     * the system; this avoids every extra full-size copy after that.)
+     */
+    private fun cappedClipText(clip: ClipData): String? {
+        val item = clip.getItemAt(0)
+        item.text?.let { raw ->
+            return raw.subSequence(0, minOf(raw.length, MAX_CLIP_CHARS)).toString()
+        }
+        item.htmlText?.let { html ->
+            // Slice before parsing so a huge HTML clip is never fully
+            // converted; 10x headroom for markup around the text.
+            val slice = html.substring(0, minOf(html.length, MAX_CLIP_CHARS * 10))
+            val parsed = if (Build.VERSION.SDK_INT >= 24)
+                Html.fromHtml(slice, Html.FROM_HTML_MODE_LEGACY)
+            else @Suppress("DEPRECATION") Html.fromHtml(slice)
+            return parsed?.subSequence(0, minOf(parsed.length, MAX_CLIP_CHARS))
+                ?.toString()
+        }
+        item.uri?.let { uri ->
+            val isText = clip.description?.let { desc ->
+                (0 until desc.mimeTypeCount).any {
+                    desc.getMimeType(it)?.startsWith("text/") == true
+                }
+            } == true
+            if (!isText) return null
+            return readUriTextCapped(uri)
+        }
+        item.intent?.let { intent ->
+            return intent.toUri(Intent.URI_INTENT_SCHEME).take(MAX_CLIP_CHARS)
+        }
+        return null
+    }
+
+    private fun readUriTextCapped(uri: Uri): String? {
+        val stream = contentResolver.openInputStream(uri) ?: return null
+        stream.use { input ->
+            val reader = InputStreamReader(input, Charsets.UTF_8)
+            val buf = CharArray(MAX_CLIP_CHARS)
+            var total = 0
+            while (total < MAX_CLIP_CHARS) {
+                val n = reader.read(buf, total, MAX_CLIP_CHARS - total)
+                if (n < 0) break
+                total += n
+            }
+            return String(buf, 0, total)
+        }
     }
 
     private fun syncClipboard() {
@@ -268,13 +430,13 @@ class HalkaImeService : InputMethodService(), KeyListener {
             val sensitive = clip.description?.extras
                 ?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
             if (sensitive) return
-            val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return
-            if (text.isBlank()) return
-            val capped = if (text.length > 2000) text.substring(0, 2000) else text
+            val capped = cappedClipText(clip) ?: return
+            if (capped.isBlank()) return
             if (clipHistory.firstOrNull() == capped) return
             clipHistory.remove(capped)
             clipHistory.add(0, capped)
-            while (clipHistory.size > 10) clipHistory.removeAt(clipHistory.size - 1)
+            while (clipHistory.size > MAX_CLIP_HISTORY)
+                clipHistory.removeAt(clipHistory.size - 1)
             saveClipHistory()
         } catch (_: Exception) { /* clipboard may be unavailable */ }
     }
@@ -352,6 +514,8 @@ class HalkaImeService : InputMethodService(), KeyListener {
         buzz()
         val ic = currentInputConnection ?: return
         lastWasSpace = false
+        if (autoShiftArmed && text.length == 1 && text[0].isLetter())
+            autoShiftArmed = false // one-shot shift consumed by this letter
         if (banglaMode && text.length == 1 && text[0].isDigit()) {
             // English digits from the number pad's script toggle /
             // quick row: commit directly, never through Avro composing
@@ -414,7 +578,9 @@ class HalkaImeService : InputMethodService(), KeyListener {
         // Double-space -> period + space (dari + space in Bangla),
         // only right after a word/closing punctuation, never after
         // an existing period or at the start of the text.
-        if (settings.doubleSpacePeriodOn && lastWasSpace && now - lastSpaceTime < 600) {
+        // (never read text before the cursor in a password field)
+        if (!sensitiveField && settings.doubleSpacePeriodOn && lastWasSpace &&
+            now - lastSpaceTime < 600) {
             val before = ic.getTextBeforeCursor(2, 0)?.toString()
             if (before != null && before.length == 2 && before[1] == ' ' &&
                 (before[0].isLetterOrDigit() || before[0] in "\"'”’)]}")) {
@@ -463,7 +629,16 @@ class HalkaImeService : InputMethodService(), KeyListener {
             updateComposing()
             return
         }
-        if (!repeat) {
+        if (!repeat && sensitiveField) {
+            // Delete a selection without reading the selected password:
+            // tracked indices only, empty commit clears the selection.
+            if (selectionStart >= 0 && selectionEnd > selectionStart) {
+                ic.commitText("", 1)
+                selectionEnd = selectionStart
+                currentWord.clear()
+                return
+            }
+        } else if (!repeat) {
             val selected = ic.getSelectedText(0)
             if (!selected.isNullOrEmpty()) {
                 ic.commitText("", 1)
@@ -485,6 +660,18 @@ class HalkaImeService : InputMethodService(), KeyListener {
         if (composing.isNotEmpty()) {
             composing.clear()
             updateComposing()
+            return
+        }
+        if (sensitiveField) {
+            // Word-delete without reading the password: Ctrl+Backspace
+            // lets the editor decide the word boundary. Editors that
+            // ignore the modifier delete one char, which is still safe.
+            val now = SystemClock.uptimeMillis()
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN,
+                KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP,
+                KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
+            currentWord.clear()
             return
         }
         val before = ic.getTextBeforeCursor(64, 0) ?: return
@@ -568,7 +755,17 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     override fun onVoiceInput() {
         buzz()
+        // No dictation into a password field: the recognizer would
+        // speak/show the password and the result must never be parked.
+        if (sensitiveField) {
+            Toast.makeText(this,
+                if (banglaMode) "পাসওয়ার্ড ফিল্ডে ভয়েস ইনপুট বন্ধ"
+                else "Voice input is off in password fields",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
         commitComposing()
+        voiceOriginFieldKey = currentFieldKey
         try {
             startActivity(Intent(this, VoiceInputActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -576,6 +773,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                     if (banglaMode) "bn-BD" else "en-US")
                 .putExtra(VoiceInputActivity.EXTRA_BANGLA, banglaMode))
         } catch (_: Exception) {
+            voiceOriginFieldKey = null
             Toast.makeText(this,
                 if (banglaMode) "ভয়েস ইনপুট পাওয়া যাচ্ছে না"
                 else "Voice input is not available",
@@ -584,11 +782,26 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     private fun commitVoiceText(text: String) {
-        val ic = currentInputConnection
-        if (ic == null) {
-            VoiceBridge.pendingText = text
+        // A result dictated for one field must never land in another,
+        // and never in a password field (M1). Drop it instead of
+        // parking it for some later field.
+        if (sensitiveField) {
+            voiceOriginFieldKey = null
             return
         }
+        val origin = voiceOriginFieldKey
+        if (origin != null && origin != currentFieldKey) {
+            voiceOriginFieldKey = null
+            return
+        }
+        val ic = currentInputConnection
+        if (ic == null) {
+            // Park with a timestamp; onStartInputView drops it if it
+            // has gone stale by the time a field is ready (M10).
+            VoiceBridge.park(text)
+            return
+        }
+        voiceOriginFieldKey = null
         commitComposing()
         lastWasSpace = false
         ic.commitText(if (text.endsWith(" ")) text else "$text ", 1)
@@ -640,5 +853,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
             ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
         }
+    }
+
+    private companion object {
+        const val MAX_CLIP_HISTORY = 10
+        const val MAX_CLIP_CHARS = 2000
     }
 }

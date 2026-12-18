@@ -42,30 +42,71 @@ data class KbSettings(
             0xFFFF8A5C.toInt(), 0xFFFF5C8A.toInt(), 0xFF4DA3FF.toInt()
         )
 
+        // A stored value of the wrong type (corrupt prefs, a value
+        // written by another version) makes getInt/getBoolean throw
+        // ClassCastException. The IME loads settings on every open, so
+        // one bad key would crash-loop the keyboard. Read each key
+        // defensively: fall back to its default and delete the bad key
+        // so the next load is clean (M9).
+        private fun SharedPreferences.safeInt(
+            key: String, default: Int, bad: MutableSet<String>
+        ): Int = try {
+            getInt(key, default)
+        } catch (_: Exception) {
+            bad.add(key); default
+        }
+
+        private fun SharedPreferences.safeBoolean(
+            key: String, default: Boolean, bad: MutableSet<String>
+        ): Boolean = try {
+            getBoolean(key, default)
+        } catch (_: Exception) {
+            bad.add(key); default
+        }
+
+        private fun SharedPreferences.safeString(key: String): String? = try {
+            getString(key, null)
+        } catch (_: Exception) {
+            null
+        }
+
         fun load(context: Context): KbSettings {
-            val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val p = try {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            } catch (_: Exception) {
+                return KbSettings()
+            }
+            val bad = mutableSetOf<String>()
             fun clamp(kind: Int, v: Int) = RustCore.clampSettingSafe(kind, v)
-            return KbSettings(
-                themeIndex = clamp(7, p.getInt("theme", 0)),
-                heightPct = clamp(0, p.getInt("height_pct", 100)),
-                textPct = clamp(1, p.getInt("text_pct", 100)),
-                bgAlphaPct = clamp(2, p.getInt("bg_alpha", 100)),
-                keyAlphaPct = clamp(3, p.getInt("key_alpha", 100)),
-                cornerDp = clamp(4, p.getInt("corner_dp", 9)),
-                gapPct = clamp(5, p.getInt("gap_pct", 100)),
-                vibrationMs = clamp(6, p.getInt("vibration_ms", 8)),
-                vibrationOn = p.getBoolean("vibration_on", true),
-                previewOn = p.getBoolean("preview_on", true),
-                animationsOn = p.getBoolean("animations_on", true),
-                suggestionBarOn = p.getBoolean("suggestion_bar_on", true),
-                numberRowOn = p.getBoolean("number_row_on", false),
-                autoNumberPadOn = p.getBoolean("auto_number_pad_on", true),
-                doubleSpacePeriodOn = p.getBoolean("double_space_period_on", true),
-                autoCapitalizeOn = p.getBoolean("auto_capitalize_on", true),
-                toolbarOn = p.getBoolean("toolbar_on", true),
-                clipboardOn = p.getBoolean("clipboard_on", true),
-                accentOverride = p.getInt("accent", 0)
+            val loaded = KbSettings(
+                themeIndex = clamp(7, p.safeInt("theme", 0, bad)),
+                heightPct = clamp(0, p.safeInt("height_pct", 100, bad)),
+                textPct = clamp(1, p.safeInt("text_pct", 100, bad)),
+                bgAlphaPct = clamp(2, p.safeInt("bg_alpha", 100, bad)),
+                keyAlphaPct = clamp(3, p.safeInt("key_alpha", 100, bad)),
+                cornerDp = clamp(4, p.safeInt("corner_dp", 9, bad)),
+                gapPct = clamp(5, p.safeInt("gap_pct", 100, bad)),
+                vibrationMs = clamp(6, p.safeInt("vibration_ms", 8, bad)),
+                vibrationOn = p.safeBoolean("vibration_on", true, bad),
+                previewOn = p.safeBoolean("preview_on", true, bad),
+                animationsOn = p.safeBoolean("animations_on", true, bad),
+                suggestionBarOn = p.safeBoolean("suggestion_bar_on", true, bad),
+                numberRowOn = p.safeBoolean("number_row_on", false, bad),
+                autoNumberPadOn = p.safeBoolean("auto_number_pad_on", true, bad),
+                doubleSpacePeriodOn = p.safeBoolean("double_space_period_on", true, bad),
+                autoCapitalizeOn = p.safeBoolean("auto_capitalize_on", true, bad),
+                toolbarOn = p.safeBoolean("toolbar_on", true, bad),
+                clipboardOn = p.safeBoolean("clipboard_on", true, bad),
+                accentOverride = p.safeInt("accent", 0, bad)
             )
+            if (bad.isNotEmpty()) {
+                try {
+                    val e = p.edit()
+                    for (key in bad) e.remove(key)
+                    e.apply()
+                } catch (_: Exception) { /* defaults already returned */ }
+            }
+            return loaded
         }
 
         fun save(context: Context, s: KbSettings) {
@@ -94,8 +135,9 @@ data class KbSettings(
 
         fun reset(context: Context) {
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            val recent = p.getString("recent_emoji", null)
-            val clips = p.getString("clip_history", null)
+            // Wrong-typed values are dropped, not preserved or crashed on.
+            val recent = p.safeString("recent_emoji")
+            val clips = p.safeString("clip_history")
             p.edit().clear().apply()
             val e = p.edit()
             if (recent != null) e.putString("recent_emoji", recent)
