@@ -212,9 +212,21 @@ pub fn transliterate_word(input: &str) -> String {
     avro_parse(input)
 }
 
+/// Hard cap on core input: the IME caps composing at 64 chars, so
+/// anything longer is a caller bug; truncating keeps transient
+/// allocation bounded no matter what crosses the JNI boundary.
+fn cap_input(input: &str) -> &str {
+    const MAX: usize = 128;
+    if input.len() <= MAX { return input; }
+    let mut end = MAX;
+    while !input.is_char_boundary(end) { end -= 1; }
+    &input[..end]
+}
+
 /// Transliterate a full string, word by word, preserving separators.
 /// Words are sliced out of `input` in place, not rebuilt char by char.
 pub fn transliterate(input: &str) -> String {
+    let input = cap_input(input);
     let mut out = String::with_capacity(input.len() * 2);
     let mut word_start: Option<usize> = None;
     for (i, ch) in input.char_indices() {
@@ -240,6 +252,7 @@ const WORDS: &str = include_str!("words.txt");
 /// Top-3 English suggestions for a prefix (case-insensitive), as
 /// borrowed words: no per-word String allocation on the JNI path.
 fn suggest_refs(prefix: &str) -> ([&'static str; 3], usize) {
+    let prefix = cap_input(prefix);
     // Borrow when to_lowercase would be the identity (the usual case:
     // the IME passes the composing word as typed, mostly lowercase).
     let p: Cow<'_, str> = if prefix.chars().all(|c| {
@@ -570,8 +583,12 @@ unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
 /// Cargo.toml (measured cost ~3 KB of .so); with panic = "abort" this
 /// would be a no-op. Allocation failure and stack overflow still
 /// abort, as everywhere in Rust.
-fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+fn guarded<T>(fallback: impl FnOnce() -> T, f: impl FnOnce() -> T) -> T {
+    // Fallback is a closure so it is only built on panic: the
+    // transliterate fallback used to clone the input on every
+    // keypress even though it was almost never used.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| fallback())
 }
 
 #[no_mangle]
@@ -580,7 +597,7 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_transliterate(
 ) -> JString {
     let s = unsafe { jstring_to_string(env, input) };
     // Fallback mirrors RustCore.transliterateSafe: the input unchanged.
-    let out = guarded(s.clone(), || transliterate(&s));
+    let out = guarded(|| s.clone(), || transliterate(&s));
     unsafe { string_to_jstring(env, &out) }
 }
 
@@ -589,7 +606,7 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_suggest(
     env: JNIEnv, _class: JObject, prefix: JString,
 ) -> JString {
     let s = unsafe { jstring_to_string(env, prefix) };
-    let out = guarded(String::new(), || {
+    let out = guarded(String::new, || {
         let (words, n) = suggest_refs(&s);
         join_lines(&words[..n])
     });
@@ -601,7 +618,7 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_suggestBangla(
     env: JNIEnv, _class: JObject, roman: JString,
 ) -> JString {
     let s = unsafe { jstring_to_string(env, roman) };
-    let out = guarded(String::new(), || {
+    let out = guarded(String::new, || {
         join_lines(suggest_bangla_refs(&s).as_slice())
     });
     unsafe { string_to_jstring(env, &out) }
@@ -727,9 +744,9 @@ mod tests {
     }
     #[test]
     fn guarded_falls_back_on_panic() {
-        assert_eq!(guarded(7, || 3), 3);
-        assert_eq!(guarded(7, || panic!("boom")), 7);
-        assert_eq!(guarded("ami".to_string(), || panic!("boom")), "ami");
+        assert_eq!(guarded(|| 7, || 3), 3);
+        assert_eq!(guarded(|| 7, || panic!("boom")), 7);
+        assert_eq!(guarded(|| "ami".to_string(), || panic!("boom")), "ami");
     }
     #[test]
     fn avro_long_input_heap_path() {
@@ -833,7 +850,7 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 pub extern "C" fn Java_com_nakib_halkaboard_RustCore_themeColors(
     env: JNIEnv, _class: JObject, index: i32,
 ) -> JString {
-    let out = guarded(String::new(), || theme_colors(index));
+    let out = guarded(String::new, || theme_colors(index));
     unsafe { string_to_jstring(env, &out) }
 }
 
@@ -841,7 +858,7 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_themeColors(
 pub extern "C" fn Java_com_nakib_halkaboard_RustCore_clampSetting(
     _env: JNIEnv, _class: JObject, kind: i32, value: i32,
 ) -> i32 {
-    guarded(value, || clamp_setting(kind, value))
+    guarded(|| value, || clamp_setting(kind, value))
 }
 
 #[cfg(test)]

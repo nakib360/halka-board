@@ -28,7 +28,8 @@ data class KbSettings(
     val autoCapitalizeOn: Boolean = true,
     val toolbarOn: Boolean = true,
     val clipboardOn: Boolean = true,
-    val accentOverride: Int = 0 // 0 = theme accent
+    val accentOverride: Int = 0, // 0 = theme accent
+    val appBangla: Boolean = true // app UI language: true = Bangla, false = English
 ) {
     companion object {
         const val PREFS = "halka"
@@ -97,7 +98,8 @@ data class KbSettings(
                 autoCapitalizeOn = p.safeBoolean("auto_capitalize_on", true, bad),
                 toolbarOn = p.safeBoolean("toolbar_on", true, bad),
                 clipboardOn = p.safeBoolean("clipboard_on", true, bad),
-                accentOverride = p.safeInt("accent", 0, bad)
+                accentOverride = p.safeInt("accent", 0, bad),
+                appBangla = p.safeBoolean("app_bangla", true, bad)
             )
             if (bad.isNotEmpty()) {
                 try {
@@ -130,6 +132,7 @@ data class KbSettings(
                 .putBoolean("toolbar_on", s.toolbarOn)
                 .putBoolean("clipboard_on", s.clipboardOn)
                 .putInt("accent", s.accentOverride)
+                .putBoolean("app_bangla", s.appBangla)
                 .apply()
         }
 
@@ -138,10 +141,12 @@ data class KbSettings(
             // Wrong-typed values are dropped, not preserved or crashed on.
             val recent = p.safeString("recent_emoji")
             val clips = p.safeString("clip_history")
+            val bangla = try { p.getBoolean("app_bangla", true) } catch (_: Exception) { true }
             p.edit().clear().apply()
             val e = p.edit()
             if (recent != null) e.putString("recent_emoji", recent)
             if (clips != null) e.putString("clip_history", clips)
+            e.putBoolean("app_bangla", bangla)
             e.apply()
         }
     }
@@ -160,12 +165,23 @@ class KbTheme(colors: IntArray) {
             0xFFF2F4F7.toInt(), 0xFF9AA3B2.toInt()
         )
 
+        // Single-entry cache: the settings preview and accent dots
+        // redraw on every slider tick, and each uncached load is a
+        // JNI call + CSV split + list allocation. One retained theme
+        // (8 ints) is negligible; the IME only ever uses one at a time.
+        private var cachedIndex = Int.MIN_VALUE
+        private var cachedTheme: KbTheme? = null
+
         fun load(index: Int): KbTheme {
+            cachedTheme?.let { if (index == cachedIndex) return it }
             val csv = RustCore.themeColorsSafe(index)
             val parsed = csv.split(',').mapNotNull {
                 runCatching { it.toLong(16).toInt() }.getOrNull()
             }
-            return KbTheme(if (parsed.size == 8) parsed.toIntArray() else FALLBACK)
+            val theme = KbTheme(if (parsed.size == 8) parsed.toIntArray() else FALLBACK)
+            cachedIndex = index
+            cachedTheme = theme
+            return theme
         }
     }
 }

@@ -489,8 +489,8 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
         val found = RustCore.suggestSafe(prefix)
         // Gboard-style: the exact typed word first, then completions
-        val result = if (found.firstOrNull() == prefix) found
-            else (listOf(prefix) + found.filter { it != prefix }).take(3)
+        val result = (if (found.firstOrNull() == prefix) found
+            else listOf(prefix) + found.filter { it != prefix }).take(3)
         lastSuggestPrefix = prefix
         lastSuggestions = result
         keyboardView?.setSuggestions(result)

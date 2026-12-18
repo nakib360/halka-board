@@ -79,14 +79,24 @@ object EmojiData {
         toneCacheBase = null
         toneCache = null
     }
-    private val cache = arrayOfNulls<List<String>>(raw.size)
+
+    // Only the current category's split list is retained; switching
+    // category or closing the panel drops it, so ~2,018 split strings
+    // are never held for the life of the IME process.
+    private var cacheCategory = -1
+    private var cacheList: List<String>? = null
     fun emojis(category: Int): List<String> {
-        cache[category]?.let { return it }
+        cacheList?.let { if (category == cacheCategory) return it }
         val list = raw[category].split(' ')
-        cache[category] = list
+        cacheCategory = category
+        cacheList = list
         return list
     }
-    fun count(category: Int): Int = raw[category].count { it == ' ' } + 1
-    val totalCount: Int get() = raw.sumOf { it.count { c -> c == ' ' } + 1 }
-    val toneVariantCount: Int get() = TONE_PACKED.count { it == ' ' }
+
+    /** Drop every lazily built emoji structure (panel closed/hidden). */
+    fun releaseAll() {
+        releaseToneCache()
+        cacheCategory = -1
+        cacheList = null
+    }
 }

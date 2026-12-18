@@ -65,6 +65,8 @@ class MainActivity : Activity() {
     private fun Float.dpF(): Float = this * density
 
     private lateinit var current: KbSettings
+    /** App UI language: English / Bangla toggle, persisted in settings. */
+    private fun tr(en: String, bn: String): String = if (current.appBangla) bn else en
     private lateinit var previewView: PreviewView
     private lateinit var previewThemeName: TextView
     private lateinit var statusDot: View
@@ -103,10 +105,9 @@ class MainActivity : Activity() {
         buildAppearanceSection(content)
         buildLayoutSection(content)
         buildTypingSection(content)
-        buildAvroSection(content)
         buildFeaturesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · হালকা কিবোর্ড", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.0.0", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -154,14 +155,33 @@ class MainActivity : Activity() {
         }
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titles.addView(text("HalkaBoard", 22f, textMain, medium = true))
-        titles.addView(text("হালকা কিবোর্ড · English + অভ্র বাংলা", 13f, textMuted).apply {
+        titles.addView(text(tr("Light keyboard", "হালকা কিবোর্ড"), 13f, textMuted).apply {
             setPadding(0, 2.dp(), 0, 0)
         })
         row.addView(titles, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(text("1.0.0", 12f, textSecondary, medium = true).apply {
+        // Language toggle: EN | বাংলা segmented pill
+        val langToggle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             background = rounded(surface, 999, hairline)
-            setPadding(10.dp(), 4.dp(), 10.dp(), 4.dp())
-        })
+            setPadding(3.dp(), 3.dp(), 3.dp(), 3.dp())
+        }
+        for ((label, bangla) in listOf("EN" to false, "বাংলা" to true)) {
+            val selected = current.appBangla == bangla
+            langToggle.addView(text(label, 12f, if (selected) accentInk else textSecondary, medium = true).apply {
+                gravity = Gravity.CENTER
+                if (selected) background = rounded(accent, 999)
+                setPadding(12.dp(), 5.dp(), 12.dp(), 5.dp())
+                isClickable = true
+                setOnClickListener {
+                    if (current.appBangla != bangla) {
+                        current = current.copy(appBangla = bangla)
+                        KbSettings.save(this@MainActivity, current)
+                        recreate()
+                    }
+                }
+            })
+        }
+        row.addView(langToggle)
         return row
     }
 
@@ -180,7 +200,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(4.dp(), 0, 4.dp(), 10.dp())
         }
-        labelRow.addView(sectionLabel("LIVE PREVIEW"),
+        labelRow.addView(sectionLabel(tr("LIVE PREVIEW", "লাইভ প্রিভিউ")),
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         previewThemeName = text("", 12f, textSecondary, medium = true)
         labelRow.addView(previewThemeName)
@@ -197,7 +217,7 @@ class MainActivity : Activity() {
     // =====================================================================
 
     private fun buildStatusSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("STATUS", first = true))
+        parent.addView(sectionHeader(tr("STATUS", "অবস্থা"), first = true))
         val card = groupCard()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -223,10 +243,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(16.dp(), 14.dp(), 16.dp(), 16.dp())
         }
-        enableButton = actionButton("১. চালু করো") {
+        enableButton = actionButton(tr("1. Enable", "১. চালু করো")) {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
         }
-        switchButton = actionButton("২. বেছে নাও") {
+        switchButton = actionButton(tr("2. Switch", "২. বেছে নাও")) {
             val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             imm.showInputMethodPicker()
         }
@@ -241,13 +261,13 @@ class MainActivity : Activity() {
     }
 
     private fun buildAppearanceSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("APPEARANCE"))
+        parent.addView(sectionHeader(tr("APPEARANCE", "চেহারা")))
         parent.addView(buildThemeGrid())
 
         // Accent colour
         val accentCard = groupCard(topMargin = 12)
         accentCard.addView(rowHeader(
-            IconKind.DROPLET, "অ্যাকসেন্ট রঙ", "Accent colour",
+            IconKind.DROPLET, tr("Accent colour", "অ্যাকসেন্ট রঙ"), tr("Highlight colour for special keys", "বিশেষ কী-র হাইলাইট রঙ"),
             trailing = text("", 13f, textMuted).also { accentCaption = it }
         ))
         val dots = LinearLayout(this).apply {
@@ -256,7 +276,7 @@ class MainActivity : Activity() {
         }
         for (a in KbSettings.ACCENTS) {
             val dot = AccentDotView(a).apply {
-                contentDescription = if (a == 0) "Theme accent" else "Custom accent"
+                contentDescription = if (a == 0) tr("Theme accent", "থিমের অ্যাকসেন্ট") else tr("Custom accent", "নিজের অ্যাকসেন্ট")
                 isClickable = true
                 setOnClickListener {
                     current = current.copy(accentOverride = a)
@@ -272,12 +292,12 @@ class MainActivity : Activity() {
         // Transparency
         val card = groupCard(topMargin = 12)
         card.addView(sliderBlock(
-            IconKind.LAYERS, "ব্যাকগ্রাউন্ড স্বচ্ছতা", "Background transparency",
+            IconKind.LAYERS, tr("Background transparency", "ব্যাকগ্রাউন্ড স্বচ্ছতা"), tr("See-through keyboard background", "কিবোর্ডের পেছনটা দেখা যাবে"),
             40, 100, current.bgAlphaPct, "%"
         ) { current = current.copy(bgAlphaPct = it); persist() })
         card.addView(divider())
         card.addView(sliderBlock(
-            IconKind.SQUARE, "কী স্বচ্ছতা", "Key transparency",
+            IconKind.SQUARE, tr("Key transparency", "কী স্বচ্ছতা"), tr("See-through keys", "কী-গুলো স্বচ্ছ হবে"),
             40, 100, current.keyAlphaPct, "%"
         ) { current = current.copy(keyAlphaPct = it); persist() })
         parent.addView(card)
@@ -354,52 +374,52 @@ class MainActivity : Activity() {
     private fun refreshAccentSelection() {
         accentDots.forEach { it.invalidate() }
         if (::accentCaption.isInitialized) {
-            accentCaption.text = if (current.accentOverride == 0) "Theme default" else "Custom"
+            accentCaption.text = if (current.accentOverride == 0) tr("Theme default", "থিমের ডিফল্ট") else tr("Custom", "নিজের")
         }
     }
 
     private fun buildLayoutSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("LAYOUT"))
+        parent.addView(sectionHeader(tr("LAYOUT", "লেআউট")))
         val card = groupCard()
         card.addView(sliderBlock(
-            IconKind.HEIGHT, "কিবোর্ডের উচ্চতা", "Keyboard height",
+            IconKind.HEIGHT, tr("Keyboard height", "কিবোর্ডের উচ্চতা"), tr("Taller or shorter keyboard", "কিবোর্ড লম্বা বা খাটো"),
             85, 120, current.heightPct, "%"
         ) { current = current.copy(heightPct = it); persist() })
         card.addView(divider())
         card.addView(sliderBlock(
-            IconKind.TYPE, "অক্ষরের আকার", "Text size",
+            IconKind.TYPE, tr("Text size", "অক্ষরের আকার"), tr("Key label size", "কী-র অক্ষরের আকার"),
             80, 130, current.textPct, "%"
         ) { current = current.copy(textPct = it); persist() })
         card.addView(divider())
         card.addView(sliderBlock(
-            IconKind.CORNER, "কোণার গোলভাব", "Corner radius",
+            IconKind.CORNER, tr("Corner radius", "কোণার গোলভাব"), tr("How round the keys are", "কী কতটা গোল হবে"),
             0, 20, current.cornerDp, " dp"
         ) { current = current.copy(cornerDp = it); persist() })
         card.addView(divider())
         card.addView(sliderBlock(
-            IconKind.GAP, "কী-র ফাঁক", "Key gap",
+            IconKind.GAP, tr("Key gap", "কী-র ফাঁক"), tr("Space between keys", "কী-গুলোর মাঝের ফাঁক"),
             0, 200, current.gapPct, "%"
         ) { current = current.copy(gapPct = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.HASH, "সংখ্যার সারি", "Number row (1–0 on top, off by default)", current.numberRowOn
+            IconKind.HASH, tr("Number row", "সংখ্যার সারি"), tr("1–0 on top, off by default", "উপরে ১–০, ডিফল্টে বন্ধ"), current.numberRowOn
         ) { current = current.copy(numberRowOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.HASH, "নাম্বার প্যাড অটো-খুলবে",
-            "Open number pad in number/phone fields", current.autoNumberPadOn
+            IconKind.HASH, tr("Auto number pad", "নাম্বার প্যাড অটো-খুলবে"),
+            tr("Open number pad in number/phone fields", "সংখ্যা/ফোনের ঘরে নাম্বার প্যাড খুলবে"), current.autoNumberPadOn
         ) { current = current.copy(autoNumberPadOn = it); persist() })
         parent.addView(card)
     }
 
     private fun buildTypingSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("TYPING & FEEDBACK"))
+        parent.addView(sectionHeader(tr("TYPING & FEEDBACK", "টাইপিং ও ফিডব্যাক")))
         val card = groupCard()
 
         lateinit var strengthBlock: View
         lateinit var strengthSeek: SeekBar
         card.addView(toggleRow(
-            IconKind.VIBRATE, "ভাইব্রেশন", "Vibration on key press", current.vibrationOn
+            IconKind.VIBRATE, tr("Vibration", "ভাইব্রেশন"), tr("Vibrate on key press", "কী চাপলে ভাইব্রেশন"), current.vibrationOn
         ) { on ->
             current = current.copy(vibrationOn = on); persist()
             strengthBlock.alpha = if (on) 1f else 0.35f
@@ -407,7 +427,7 @@ class MainActivity : Activity() {
         })
         card.addView(divider())
         val strength = sliderBlock(
-            IconKind.ACTIVITY, "ভাইব্রেশনের শক্তি", "Vibration strength",
+            IconKind.ACTIVITY, tr("Vibration strength", "ভাইব্রেশনের শক্তি"), tr("How strong the buzz is", "ভাইব্রেশন কতটা জোরে হবে"),
             0, 40, current.vibrationMs, " ms"
         ) { current = current.copy(vibrationMs = it); persist() }
         strengthBlock = strength
@@ -417,140 +437,65 @@ class MainActivity : Activity() {
         card.addView(strengthBlock)
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.EYE, "কী-প্রেস প্রিভিউ বাবল", "Key-press preview bubble", current.previewOn
+            IconKind.EYE, tr("Key-press preview bubble", "কী-প্রেস প্রিভিউ বাবল"), tr("Big letter pops up on press", "চাপ দিলে বড় অক্ষর ভেসে ওঠে"), current.previewOn
         ) { current = current.copy(previewOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.SPARKLES, "অ্যানিমেশন", "Animations", current.animationsOn
+            IconKind.SPARKLES, tr("Animations", "অ্যানিমেশন"), tr("Smooth key and mode transitions", "মসৃণ কী ও মোড বদল"), current.animationsOn
         ) { current = current.copy(animationsOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.LIST, "সাজেশন বার", "Suggestion bar", current.suggestionBarOn
+            IconKind.LIST, tr("Suggestion bar", "সাজেশন বার"), tr("Word suggestions above the keys", "কী-র উপরে শব্দের সাজেশন"), current.suggestionBarOn
         ) { current = current.copy(suggestionBarOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.TYPE, "ডাবল-স্পেসে দাঁড়ি/পিরিয়ড",
-            "Double-space for period (। in Bangla)", current.doubleSpacePeriodOn
+            IconKind.TYPE, tr("Double-space period", "ডাবল-স্পেসে দাঁড়ি/পিরিয়ড"),
+            tr("Double-space for period (। in Bangla)", "দুইবার স্পেসে দাঁড়ি/পিরিয়ড"), current.doubleSpacePeriodOn
         ) { current = current.copy(doubleSpacePeriodOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.SHIFT, "অটো ক্যাপিটাল",
-            "Auto-capitalize sentences (English)", current.autoCapitalizeOn
+            IconKind.SHIFT, tr("Auto-capitalize", "অটো ক্যাপিটাল"),
+            tr("Capitalize sentence starts (English)", "বাক্যের শুরুতে বড় অক্ষর (English)"), current.autoCapitalizeOn
         ) { current = current.copy(autoCapitalizeOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.LIST, "টুলবার",
-            "Toolbar (clipboard, theme, voice…)", current.toolbarOn
+            IconKind.LIST, tr("Toolbar", "টুলবার"),
+            tr("Clipboard, theme, voice and more", "ক্লিপবোর্ড, থিম, ভয়েস ইত্যাদি"), current.toolbarOn
         ) { current = current.copy(toolbarOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.CLIPBOARD, "ক্লিপবোর্ড হিস্ট্রি",
-            "Clipboard history (this phone only)", current.clipboardOn
+            IconKind.CLIPBOARD, tr("Clipboard history", "ক্লিপবোর্ড হিস্ট্রি"),
+            tr("Last copies, this phone only", "শেষ কপিগুলো, শুধু এই ফোনেই"), current.clipboardOn
         ) { current = current.copy(clipboardOn = it); persist() })
         parent.addView(card)
     }
 
-    private fun buildAvroSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("AVRO TIPS"))
-        val card = groupCard()
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(16.dp(), 16.dp(), 16.dp(), 16.dp())
-        }
-        body.addView(text("ইংরেজি অক্ষরে লিখলেই বাংলা হবে", 16f, textMain, medium = true))
-        body.addView(text("Type Bangla with English letters", 13f, textMuted).apply {
-            setPadding(0, 2.dp(), 0, 14.dp())
-        })
-
-        val examples = listOf(
-            "ami" to "আমি", "bangla" to "বাংলা",
-            "kemon acho" to "কেমন আছো", "bondhu" to "বন্ধু",
-            "bishwo" to "বিশ্ব", "dhonnobad" to "ধন্যবাদ"
-        )
-        var i = 0
-        while (i < examples.size) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            for (col in 0 until 2) {
-                val (en, bn) = examples[i]
-                // stacked chip: typed English over the Bangla result,
-                // so long pairs (kemon acho → কেমন আছো) never overflow
-                val cell = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    background = rounded(surfaceAlt, 10)
-                    setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
-                }
-                cell.addView(text(en, 12f, textMuted).apply {
-                    typeface = Typeface.MONOSPACE
-                })
-                cell.addView(text(bn, 15f, textMain, medium = true).apply {
-                    setPadding(0, 3.dp(), 0, 0)
-                })
-                row.addView(cell, LinearLayout.LayoutParams(0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (col > 0) leftMargin = 8.dp()
-                })
-                i++
-            }
-            if (body.childCount > 2) {
-                row.layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = 8.dp() }
-            }
-            body.addView(row)
-        }
-
-        body.addView(text("CAPITAL LETTERS · SHIFT ধরে লিখো", 11f, textMuted, medium = true).apply {
-            letterSpacing = 0.08f
-            setPadding(0, 18.dp(), 0, 8.dp())
-        })
-        body.addView(text(
-            "T → ট    Th → ঠ    D → ড    Dh → ঢ\n" +
-                "N → ণ    S → শ    Sh → ষ    R → ড়\n" +
-                "I → ঈ    U → ঊ    O → ও",
-            14f, textMain
-        ).apply { setLineSpacing(0f, 1.5f) })
-
-        body.addView(text("MORE", 11f, textMuted, medium = true).apply {
-            letterSpacing = 0.08f
-            setPadding(0, 16.dp(), 0, 8.dp())
-        })
-        body.addView(text(
-            "ng → ং    : → ঃ    ^ → ঁ    . → ।\n" +
-                "সংখ্যা লিখলে বাংলা সংখ্যা হবে:  123 → ১২৩",
-            14f, textMain
-        ).apply { setLineSpacing(0f, 1.5f) })
-
-        card.addView(body)
-        parent.addView(card)
-    }
-
     private fun buildFeaturesSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("FEATURES"))
+        parent.addView(sectionHeader(tr("FEATURES", "ফিচার")))
         val card = groupCard()
         val features = listOf(
-            Triple(IconKind.GLOBE, "English + অভ্র বাংলা",
-                "EN / BN বাটনে বদলাও, স্পেসবারে মোড"),
-            Triple(IconKind.LIST, "সাজেশন বার",
-                "লেখা শব্দ মাঝখানে, সাজেশন দুই পাশে"),
-            Triple(IconKind.SMILE, "সব ইমোজি",
-                "৯ ক্যাটাগরিতে ৩,৭৭৩টি, লং-প্রেসে স্কিন-টোন"),
-            Triple(IconKind.ENTER, "স্মার্ট Enter",
-                "Search, Send, Next, Done — অটো বদলায়"),
-            Triple(IconKind.EYE, "কী-প্রেস প্রিভিউ",
-                "চাপ দিলেই উপরে বড় অক্ষর ভেসে ওঠে"),
-            Triple(IconKind.BACKSPACE, "স্মুথ ব্যাকস্পেস",
-                "ধরে রাখলে গতি বাড়ে, শব্দ ধরে মোছে"),
-            Triple(IconKind.HASH, "সংখ্যার সারি",
-                "উপরে ১–০, লং-প্রেসে ! @ # $ %"),
-            Triple(IconKind.CLIPBOARD, "ক্লিপবোর্ড",
-                "শেষ ১০টি কপি, শুধু এই ফোনেই থাকে"),
-            Triple(IconKind.MIC, "ভয়েস টাইপিং",
-                "বাংলা/English — সিস্টেম ভয়েস ইনপুট"),
-            Triple(IconKind.LIST, "স্পেসবার সোয়াইপ",
-                "স্পেসবারে সোয়াইপ করলে কার্সর সরে"),
-            Triple(IconKind.FEATHER, "হালকা ডিজাইন",
-                "একটাই Canvas ভিউ, 2 GB RAM-এও দ্রুত")
+            Triple(IconKind.GLOBE, tr("English + Bangla", "English + বাংলা"),
+                tr("Switch with EN / BN, mode on the spacebar", "EN / BN বাটনে বদলাও, স্পেসবারে মোড")),
+            Triple(IconKind.LIST, tr("Suggestion bar", "সাজেশন বার"),
+                tr("Typed word in the middle, suggestions on both sides", "লেখা শব্দ মাঝখানে, সাজেশন দুই পাশে")),
+            Triple(IconKind.SMILE, tr("All emoji", "সব ইমোজি"),
+                tr("3,773 in 9 categories, long-press for skin tone", "৯ ক্যাটাগরিতে ৩,৭৭৩টি, লং-প্রেসে স্কিন-টোন")),
+            Triple(IconKind.ENTER, tr("Smart Enter", "স্মার্ট Enter"),
+                tr("Search, Send, Next, Done — changes automatically", "Search, Send, Next, Done — অটো বদলায়")),
+            Triple(IconKind.EYE, tr("Key-press preview", "কী-প্রেস প্রিভিউ"),
+                tr("A big letter pops up as you press", "চাপ দিলেই উপরে বড় অক্ষর ভেসে ওঠে")),
+            Triple(IconKind.BACKSPACE, tr("Smooth backspace", "স্মুথ ব্যাকস্পেস"),
+                tr("Hold to speed up, deletes word by word", "ধরে রাখলে গতি বাড়ে, শব্দ ধরে মোছে")),
+            Triple(IconKind.HASH, tr("Number row", "সংখ্যার সারি"),
+                tr("1–0 on top, long-press for ! @ # $ %", "উপরে ১–০, লং-প্রেসে ! @ # $ %")),
+            Triple(IconKind.CLIPBOARD, tr("Clipboard", "ক্লিপবোর্ড"),
+                tr("Last 10 copies, kept only on this phone", "শেষ ১০টি কপি, শুধু এই ফোনেই থাকে")),
+            Triple(IconKind.MIC, tr("Voice typing", "ভয়েস টাইপিং"),
+                tr("Bangla/English via system voice input", "বাংলা/English — সিস্টেম ভয়েস ইনপুট")),
+            Triple(IconKind.LIST, tr("Spacebar swipe", "স্পেসবার সোয়াইপ"),
+                tr("Swipe the spacebar to move the cursor", "স্পেসবারে সোয়াইপ করলে কার্সর সরে")),
+            Triple(IconKind.FEATHER, tr("Lightweight design", "হালকা ডিজাইন"),
+                tr("One Canvas view, fast even on 2 GB RAM", "একটাই Canvas ভিউ, 2 GB RAM-এও দ্রুত"))
         )
         features.forEachIndexed { idx, (icon, title, subtitle) ->
             if (idx > 0) card.addView(divider())
@@ -560,18 +505,20 @@ class MainActivity : Activity() {
     }
 
     private fun buildAboutSection(parent: LinearLayout) {
-        parent.addView(sectionHeader("ABOUT"))
+        parent.addView(sectionHeader(tr("ABOUT", "সম্পর্কে")))
         val card = groupCard()
 
         // Privacy (full text kept, tidied under its row)
         val privacy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        privacy.addView(rowHeader(IconKind.SHIELD, "গোপনীয়তা", "Privacy", verticalPadding = 14))
+        privacy.addView(rowHeader(IconKind.SHIELD, tr("Privacy", "গোপনীয়তা"), tr("Nothing you type leaves your phone", "তুমি যা টাইপ করো তা ফোনের বাইরে যায় না"), verticalPadding = 14))
         privacy.addView(text(
-            "HalkaBoard-এর ইন্টারনেট পারমিশনই নেই। তুমি যা টাইপ করো " +
-                "তা ফোনের বাইরে কোথাও যায় না — কোনো সার্ভার নেই, " +
-                "কোনো ট্র্যাকিং নেই।\n\n" +
+            tr(
                 "No internet permission, no servers, no tracking. " +
-                "Nothing you type ever leaves your phone.",
+                    "Nothing you type ever leaves your phone.",
+                "HalkaBoard-এর ইন্টারনেট পারমিশনই নেই। তুমি যা টাইপ করো " +
+                    "তা ফোনের বাইরে কোথাও যায় না — কোনো সার্ভার নেই, " +
+                    "কোনো ট্র্যাকিং নেই।"
+            ),
             13.5f, textSecondary
         ).apply {
             setLineSpacing(0f, 1.45f)
@@ -580,14 +527,8 @@ class MainActivity : Activity() {
         card.addView(privacy)
         card.addView(divider())
 
-        card.addView(rowHeader(
-            IconKind.INFO, "সংস্করণ", "Version · Rust core + Kotlin",
-            trailing = text("1.0.0", 14f, textSecondary, medium = true)
-        ))
-        card.addView(divider())
-
         val github = rowHeader(
-            IconKind.CODE, "GitHub", "github.com/nakib360/halka-board",
+            IconKind.CODE, "GitHub", tr("Source code on GitHub", "GitHub-এ সোর্স কোড"),
             trailing = ChevronView()
         )
         github.isClickable = true
@@ -600,17 +541,17 @@ class MainActivity : Activity() {
         card.addView(divider())
 
         val reset = rowHeader(
-            IconKind.RESET, "সব ডিফল্টে ফেরাও", "Reset all settings to defaults",
+            IconKind.RESET, tr("Reset all settings", "সব ডিফল্টে ফেরাও"), tr("Back to default theme, size and toggles", "থিম, আকার, টগল — সব আগের মতো"),
             titleColor = red, iconColor = red
         )
         reset.isClickable = true
         reset.foreground = ripple(0)
         reset.setOnClickListener {
             AlertDialog.Builder(this)
-                .setTitle("সব ডিফল্টে ফেরাও?")
-                .setMessage("Reset all settings to defaults? থিম, আকার, টগল — সব আগের মতো হয়ে যাবে।")
-                .setNegativeButton("বাতিল · Cancel", null)
-                .setPositiveButton("রিসেট · Reset") { _, _ ->
+                .setTitle(tr("Reset all settings?", "সব ডিফল্টে ফেরাও?"))
+                .setMessage(tr("Theme, size and toggles will go back to defaults.", "থিম, আকার, টগল — সব আগের মতো হয়ে যাবে।"))
+                .setNegativeButton(tr("Cancel", "বাতিল"), null)
+                .setPositiveButton(tr("Reset", "রিসেট")) { _, _ ->
                     KbSettings.reset(this)
                     recreate()
                 }
@@ -638,22 +579,22 @@ class MainActivity : Activity() {
         when {
             selected -> {
                 statusDot.background = dot(green)
-                statusTitle.text = "চালু আছে, বেছে নেওয়া হয়েছে"
-                statusSubtitle.text = "Enabled and selected — ready"
+                statusTitle.text = tr("Enabled and selected", "চালু আছে, বেছে নেওয়া হয়েছে")
+                statusSubtitle.text = tr("Ready to type", "টাইপ করার জন্য তৈরি")
                 styleButton(enableButton, primary = false)
                 styleButton(switchButton, primary = false)
             }
             enabled -> {
                 statusDot.background = dot(accent)
-                statusTitle.text = "চালু আছে, এবার বেছে নাও"
-                statusSubtitle.text = "Enabled — now switch (step 2)"
+                statusTitle.text = tr("Enabled — now switch", "চালু আছে, এবার বেছে নাও")
+                statusSubtitle.text = tr("Tap step 2 to choose HalkaBoard", "২ নম্বর ধাপে HalkaBoard বেছে নাও")
                 styleButton(enableButton, primary = false)
                 styleButton(switchButton, primary = true)
             }
             else -> {
                 statusDot.background = dot(red)
-                statusTitle.text = "এখনো চালু হয়নি"
-                statusSubtitle.text = "Not enabled yet — start at step 1"
+                statusTitle.text = tr("Not enabled yet", "এখনো চালু হয়নি")
+                statusSubtitle.text = tr("Start at step 1", "১ নম্বর ধাপ থেকে শুরু করো")
                 styleButton(enableButton, primary = true)
                 styleButton(switchButton, primary = false)
             }
@@ -846,7 +787,7 @@ class MainActivity : Activity() {
     private enum class IconKind {
         DROPLET, LAYERS, SQUARE, HEIGHT, TYPE, CORNER, GAP, VIBRATE,
         ACTIVITY, EYE, SPARKLES, LIST, GLOBE, SMILE, ENTER, BACKSPACE,
-        FEATHER, SHIELD, INFO, CODE, RESET, HASH, CLIPBOARD, SHIFT, MIC
+        FEATHER, SHIELD, CODE, RESET, HASH, CLIPBOARD, SHIFT, MIC
     }
 
     /**
@@ -978,10 +919,6 @@ class MainActivity : Activity() {
                     }
                     canvas.drawPath(p, paint)
                     line(9f, 11.5f, 11.2f, 13.7f); line(11.2f, 13.7f, 15f, 9.5f)
-                }
-                IconKind.INFO -> { // lucide:info
-                    circle(12f, 12f, 9.5f)
-                    line(12f, 11f, 12f, 16f); circle(12f, 7.8f, 0.6f)
                 }
                 IconKind.CODE -> { // lucide:code
                     line(8f, 7f, 3f, 12f); line(3f, 12f, 8f, 17f)
@@ -1216,7 +1153,7 @@ class MainActivity : Activity() {
                     null, t.special, t.text, KbIcon.BACKSPACE)
             }
 
-            // bottom row: EN, globe, space (অভ্র), comma, enter (accent)
+            // bottom row: EN, globe, space, comma, enter (accent)
             run {
                 val top = cursorY + (keyH + gap) * (rowIdx + 3)
                 val unit = (w - pad * 2 - gap * 9) / 10f
@@ -1229,7 +1166,7 @@ class MainActivity : Activity() {
                 }
                 bottomKey(1.5f, "EN", t.special, t.text)
                 bottomKey(1f, null, t.special, t.text, KbIcon.GLOBE)
-                bottomKey(4.5f, "অভ্র", t.key, t.muted)
+                bottomKey(4.5f, "বাংলা", t.key, t.muted)
                 bottomKey(1f, ",", t.special, t.text)
                 bottomKey(2f, null, accentColor, accentInk, KbIcon.ENTER)
             }

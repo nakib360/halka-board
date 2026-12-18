@@ -459,7 +459,7 @@ class KeyboardView(context: Context) : View(context) {
         dismissPopups()
         // Leaving the emoji panel: drop the lazily built skin-tone
         // index/cache so it is not retained while typing (M6).
-        if (mode == KbMode.EMOJI && m != KbMode.EMOJI) EmojiData.releaseToneCache()
+        if (mode == KbMode.EMOJI && m != KbMode.EMOJI) EmojiData.releaseAll()
         mode = m
         if (m == KbMode.EMOJI) {
             emojiScrollY = 0f
@@ -820,10 +820,13 @@ class KeyboardView(context: Context) : View(context) {
             action == "ENTER" -> accentPaint
             action == "SHIFT" && shiftState > 0 -> accentPaint
             // Quick-row digits (PADQ0..9) are digit keys, not special
-            // keys; an empty action is a plain key too. Only real
-            // functional keys and pad operators get the special colour.
+            // keys; an empty action is a plain key too. Operators
+            // (+-*/%) are character keys like their neighbours on the
+            // symbols page and number pad, so they get the normal key
+            // colour; only real functional keys (multi-letter actions
+            // such as SHIFT/DEL/SYM/LANG) get the special colour.
             action.isEmpty() || action.startsWith("PADQ") -> keyPaint
-            action.length > 1 || action in "+-*/%" -> specialPaint
+            action.length > 1 -> specialPaint
             else -> keyPaint
         }
         // press: key scales down a hair; release: highlight fades out
@@ -1368,6 +1371,7 @@ class KeyboardView(context: Context) : View(context) {
                     if (idx != emojiCategory) {
                         emojiCategory = idx
                         emojiScrollY = 0f
+                        stopFling() // a running fling must not scroll the new category
                         invalidate()
                     }
                 }
@@ -1595,7 +1599,7 @@ class KeyboardView(context: Context) : View(context) {
             pressStart.remove(p)
             // Only animate release for a key still in the current
             // layout; a stale Placed would leak in releaseStart (M2).
-            if (placed.contains(p)) { releaseStart[p] = nowMs(); kickAnimation() }
+            if (placed.contains(p) && settings.animationsOn) { releaseStart[p] = nowMs(); kickAnimation() }
             invalidateRect(p.rect)
         }
         if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
@@ -1729,19 +1733,25 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (changedView === this && visibility != VISIBLE) dismissPopups()
+        if (changedView === this && visibility != VISIBLE) {
+            dismissPopups()
+            EmojiData.releaseAll() // hidden: don't retain emoji data while typing elsewhere
+        }
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        if (visibility != VISIBLE) dismissPopups()
+        if (visibility != VISIBLE) {
+            dismissPopups()
+            EmojiData.releaseAll()
+        }
     }
 
     override fun onDetachedFromWindow() {
         // dismissPopups stops DEL repeat, fling, animation, preview
         // and every pending timer; also drop the emoji tone index.
         dismissPopups()
-        EmojiData.releaseToneCache()
+        EmojiData.releaseAll()
         super.onDetachedFromWindow()
     }
 }
