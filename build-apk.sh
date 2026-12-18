@@ -51,7 +51,12 @@ zip -q -0 unsigned.apk lib/arm64-v8a/libhalkaboard_core.so lib/armeabi-v7a/libha
 cd ../..
 # 5. align + sign
 "$BT/zipalign" -f 4 build/manual/unsigned.apk build/manual/aligned.apk
+# Sign with ALL schemes (v1 JAR + v2 + v3): v3-only APKs fail to
+# install ("the app wasn't installed") on some Realme/Android
+# installer versions. Same keystore, so updates install over the
+# existing app.
 "$BT/apksigner" sign \
+  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
   --ks halkaboard.keystore --ks-pass pass:$HALKABOARD_KEYSTORE_PASSWORD \
   --key-pass pass:$HALKABOARD_KEYSTORE_PASSWORD --ks-key-alias halkaboard \
   --out HalkaBoard.apk build/manual/aligned.apk
