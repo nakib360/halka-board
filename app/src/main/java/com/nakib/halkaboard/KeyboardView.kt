@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +12,15 @@ import android.view.Choreographer
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+
+/**
+ * Reasonable cap for one composing word (roman letters in Bangla mode).
+ * The service should commit/reset composing before it grows past this:
+ * transliteration + suggestion work per keystroke is O(n) in the word
+ * length, so an unbounded word makes typing O(n^2). Normal words are
+ * far shorter; KeyboardView also caps the preview it stores/draws.
+ */
+const val MAX_COMPOSING_CHARS = 64
 
 /** Actions the keyboard sends to the IME service. */
 interface KeyListener {
@@ -93,6 +103,10 @@ class KeyboardView(context: Context) : View(context) {
     private var spaceStartX = 0f
     private var spaceStepsSent = 0
     private var spaceSwiped = false
+    // Number-pad space is committed on touch-UP (not down): a numeric
+    // field may reject the space, and a swipe must then never ask the
+    // service to delete a character that was never inserted (M12).
+    private var spaceDeferred = false
     // effective row height for the current mode (symbols stretch to
     // fill the same total height as alpha+number-row)
     private var curRowH = 56f
@@ -151,6 +165,22 @@ class KeyboardView(context: Context) : View(context) {
     private val previewTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = 30f * density
     }
+    // Mode-switch fade is applied directly to paint alphas instead of
+    // a full-size saveLayerAlpha layer (M7). bgPaint is included so
+    // the caps-lock dot fades too; the background itself is drawn
+    // before the alphas are scaled, so it never fades.
+    private val fadePaints = arrayOf(
+        bgPaint, keyPaint, keyPressPaint, specialPaint, accentPaint,
+        popupPaint, popupSelPaint, dividerPaint, textPaint,
+        smallTextPaint, barTextPaint, glyphPaint, emojiPaint,
+        previewPaint, previewTextPaint
+    )
+    private val fadeBaseAlphas = IntArray(fadePaints.size)
+    private var modeAlpha = 255
+    // Reused scratch geometry: onDraw/onTouchEvent allocate nothing.
+    private val scratchRect = RectF()
+    private val oldPreviewRect = RectF()
+    private val clipBounds = Rect()
     private var altSelected: Int = -1
     private var altPointerId: Int = -1
     private var symbolPage2 = false
@@ -196,7 +226,10 @@ class KeyboardView(context: Context) : View(context) {
     private var animLoopRunning = false
     private val animFrame = Choreographer.FrameCallback {
         animLoopRunning = false
-        invalidate()
+        // Dirty region only (M7): a press/release/preview/bar frame
+        // redraws just its own area, not the whole keyboard. The
+        // mode-switch slide moves everything, so it stays full-size.
+        invalidateAnimationDirty()
         if (animationsActive()) startAnimLoop()
     }
 
@@ -212,13 +245,93 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun animationsActive(): Boolean {
+        if (!settings.animationsOn) {
+            pressStart.clear(); releaseStart.clear()
+            return false
+        }
         val n = nowMs()
-        return n - modeAnimStart < 180 || n - previewAnimStart < 120 ||
-            n - popupAnimStart < 140 || n - barAnimStart < 140 ||
-            n - shiftAnimStart < 160 ||
-            pressStart.values.any { n - it < 120 } ||
-            releaseStart.values.any { n - it < 160 }
+        // Prune expired entries instead of scanning a map that only
+        // ever grows: press/release entries are removed as soon as
+        // their animation ends (M2), so both maps stay finger-sized.
+        pruneExpired(pressStart, n, 120)
+        pruneExpired(releaseStart, n, 160)
+        return (modeAnimStart != 0L && n - modeAnimStart < 180) ||
+            (previewAnimStart != 0L && n - previewAnimStart < 120) ||
+            (popupAnimStart != 0L && n - popupAnimStart < 140) ||
+            (barAnimStart != 0L && n - barAnimStart < 140) ||
+            (shiftAnimStart != 0L && n - shiftAnimStart < 160) ||
+            pressStart.isNotEmpty() || releaseStart.isNotEmpty()
     }
+
+    private fun pruneExpired(map: HashMap<Placed, Long>, now: Long, durationMs: Long) {
+        if (map.isEmpty()) return
+        val it = map.entries.iterator()
+        while (it.hasNext()) {
+            if (now - it.next().value >= durationMs) it.remove()
+        }
+    }
+
+    private fun unionDirty(left: Float, top: Float, right: Float, bottom: Float) {
+        val l = left.toInt() - 2; val t = top.toInt() - 2
+        val r = right.toInt() + 2; val b = bottom.toInt() + 2
+        if (!animDirtyAny) {
+            animDirtyL = l; animDirtyT = t; animDirtyR = r; animDirtyB = b
+            animDirtyAny = true
+        } else {
+            if (l < animDirtyL) animDirtyL = l
+            if (t < animDirtyT) animDirtyT = t
+            if (r > animDirtyR) animDirtyR = r
+            if (b > animDirtyB) animDirtyB = b
+        }
+    }
+
+    private fun invalidateAnimationDirty() {
+        // Windows run ~50ms past each duration so the final frame
+        // (full alpha / settled position) is invalidated once more
+        // after animationsActive() stops the loop.
+        if (!settings.animationsOn) return
+        val n = nowMs()
+        if (modeAnimStart != 0L && n - modeAnimStart < 230) {
+            invalidate() // slide/fade moves the whole content
+            return
+        }
+        animDirtyAny = false
+        if (barAnimStart != 0L && n - barAnimStart < 190)
+            unionDirty(0f, 0f, width.toFloat(), barH)
+        if (previewText != null && previewAnimStart != 0L && n - previewAnimStart < 170)
+            unionDirty(previewRect.left, previewRect.top, previewRect.right, previewRect.bottom)
+        if (popupAnimStart != 0L && n - popupAnimStart < 190) {
+            for (p in altPopup) unionDirty(p.rect.left, p.rect.top, p.rect.right, p.rect.bottom)
+            for (p in tonePopup) unionDirty(p.rect.left, p.rect.top, p.rect.right, p.rect.bottom)
+        }
+        if (shiftAnimStart != 0L && n - shiftAnimStart < 210) {
+            for (p in placed) if (p.key.action == "SHIFT") {
+                unionDirty(p.rect.left, p.rect.top, p.rect.right, p.rect.bottom)
+                break
+            }
+        }
+        for (p in pressStart.keys) unionDirty(p.rect.left, p.rect.top, p.rect.right, p.rect.bottom)
+        for (p in releaseStart.keys) unionDirty(p.rect.left, p.rect.top, p.rect.right, p.rect.bottom)
+        if (animDirtyAny) invalidate(animDirtyL, animDirtyT, animDirtyR, animDirtyB)
+    }
+
+    /** Stop the animation loop and forget every animation start. */
+    private fun stopAnimation() {
+        if (animLoopRunning) {
+            Choreographer.getInstance().removeFrameCallback(animFrame)
+            animLoopRunning = false
+        }
+        modeAnimStart = 0L; previewAnimStart = 0L; popupAnimStart = 0L
+        barAnimStart = 0L; shiftAnimStart = 0L
+        pressStart.clear(); releaseStart.clear()
+        modeAlpha = 255
+    }
+
+    /** [color] with the mode-switch fade applied (for icon colours). */
+    private fun fadeColor(color: Int): Int =
+        if (modeAlpha >= 255) color
+        else (color and 0x00FFFFFF) or
+            ((Color.alpha(color) * modeAlpha / 255) shl 24)
 
     private fun startAnimLoop() {
         if (animLoopRunning) return
@@ -229,39 +342,110 @@ class KeyboardView(context: Context) : View(context) {
     private fun kickAnimation() { if (settings.animationsOn) startAnimLoop() }
     private var longPressRunnable: Runnable? = null
     private var repeatRunnable: Runnable? = null
+    private var repeatPointerId = -1 // pointer that owns DEL repeat
+    // dirty-region accumulator for animation frames (M7)
+    private var animDirtyL = 0; private var animDirtyT = 0
+    private var animDirtyR = 0; private var animDirtyB = 0
+    private var animDirtyAny = false
     private var lastShiftTap = 0L
 
     // ---- public API ----
     fun setSuggestions(list: List<String>) {
         if (list == suggestions) return
-        suggestions = list
+        // The bar only ever shows 3 slots; never retain more.
+        suggestions = if (list.size > 3) list.take(3) else list
         barAnimStart = nowMs(); kickAnimation()
         invalidate(0, 0, width, barH.toInt())
     }
 
     fun setComposingPreview(text: String) {
-        if (text == composingPreview) return
-        composingPreview = text
+        // Cap what we store/draw (see MAX_COMPOSING_CHARS): keep the
+        // tail of an over-long word, marked with an ellipsis, so a
+        // pathological composing string cannot make every frame O(n).
+        val capped = if (text.length <= MAX_COMPOSING_CHARS) text else {
+            var start = text.length - (MAX_COMPOSING_CHARS - 1)
+            // don't start on a combining mark / low surrogate
+            while (start < text.length &&
+                (Character.getType(text[start]) == Character.NON_SPACING_MARK.toInt() ||
+                    text[start].isLowSurrogate())) start++
+            "…" + text.substring(start)
+        }
+        if (capped == composingPreview) return
+        composingPreview = capped
         barAnimStart = nowMs(); kickAnimation()
         invalidate(0, 0, width, barH.toInt())
     }
 
-    /** Dismiss any floating popup and cancel pending long-press timers. */
-    fun dismissPopups() {
+    /** Stop DEL key-repeat, whichever pointer owns it. */
+    private fun stopRepeat() {
+        repeatRunnable?.let { handler.removeCallbacks(it) }
+        repeatRunnable = null
+        repeatPointerId = -1
+    }
+
+    private fun stopRepeatFor(pointerId: Int) {
+        if (pointerId == repeatPointerId) stopRepeat()
+    }
+
+    /**
+     * Forget all in-flight touch state: pending long-press/repeat
+     * timers, popups, preview, pressed keys and panel touches.
+     * Used on ACTION_CANCEL and whenever the keyboard is hidden, so
+     * nothing (above all DEL repeat) can keep running unseen (M3).
+     */
+    private fun cancelTouchState() {
+        stopRepeat()
         longPressRunnable?.let { handler.removeCallbacks(it) }
         longPressRunnable = null
         toneLongPress?.let { handler.removeCallbacks(it) }
         toneLongPress = null
         clipLongPress?.let { handler.removeCallbacks(it) }
         clipLongPress = null
-        if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) invalidate()
         altPopup = emptyList(); altSelected = -1; altPointerId = -1
         tonePopup = emptyList(); toneSelected = -1
         previewText = null; previewPointerId = -1
+        pointerKeys.clear(); pressedKeys.clear()
+        pressStart.clear(); releaseStart.clear()
+        toolbarPressed = -1
+        spacePointerId = -1; spaceSwiped = false; spaceDeferred = false
+        spaceStepsSent = 0
+        emojiTouchActive = false; emojiPointerId = -1; emojiPressedIndex = -1
+        clipTouchActive = false; clipPointerId = -1; clipPressedIndex = -1
+    }
+
+    /**
+     * Dismiss any floating popup and stop everything transient:
+     * DEL repeat, emoji fling, animations and the key preview.
+     * The service calls this when the keyboard is hidden/finished.
+     */
+    fun dismissPopups() {
+        val hadPopup = altPopup.isNotEmpty() || tonePopup.isNotEmpty() ||
+            previewText != null
+        cancelTouchState()
+        stopFling()
+        stopAnimation()
+        if (hadPopup) invalidate()
+    }
+
+    /**
+     * Clear one-shot shift / caps lock and the double-tap timer.
+     * The service must call this when the input field changes
+     * (before any auto-capitalize for the new field), so an armed
+     * shift or caps lock never leaks into the next field (M11).
+     */
+    fun resetShiftState() {
+        val changed = shiftState != 0
+        shiftState = 0
+        lastShiftTap = 0L
+        shiftAnimStart = 0L
+        if (changed) invalidate()
     }
 
     fun setMode(m: KbMode) {
         dismissPopups()
+        // Leaving the emoji panel: drop the lazily built skin-tone
+        // index/cache so it is not retained while typing (M6).
+        if (mode == KbMode.EMOJI && m != KbMode.EMOJI) EmojiData.releaseToneCache()
         mode = m
         if (m == KbMode.EMOJI) {
             emojiScrollY = 0f
@@ -384,7 +568,13 @@ class KeyboardView(context: Context) : View(context) {
             "b" to listOf(";"), "n" to listOf("ñ", "'"),
             "m" to listOf("\"")
         )
-        val BN_DIGITS = "০১২৩৪৫৬৭৮৯" // index = digit value
+        // Prebuilt digit strings: drawKey never allocates per frame.
+        val DIGIT_STRINGS = arrayOf("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
+        val BN_DIGIT_STRINGS = arrayOf("০", "১", "২", "৩", "৪", "৫", "৬", "৭", "৮", "৯")
+        // Suggestion bar slots: left=1, center=0 (typed word), right=2.
+        val SLOT_INDEX = intArrayOf(1, 0, 2)
+        val DARI_ALTS = listOf(".", ",", "?", "!", ";", ":", "'", "\"", "-", "…")
+        val NUMPAD_WEIGHTS = floatArrayOf(0.62f, 1f, 1f, 1f, 1f)
         val NUMBER_ROW: List<Key> = listOf(
             Key("1", "1", 1f, listOf("!")), Key("2", "2", 1f, listOf("@")),
             Key("3", "3", 1f, listOf("#")), Key("4", "4", 1f, listOf("$")),
@@ -468,6 +658,9 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun layoutKeys() {
         placed.clear()
+        // Placed objects are recreated below; press/release entries
+        // keyed by the old objects must not outlive the layout (M2).
+        pressStart.clear(); releaseStart.clear()
         if (width == 0) return
         val rows = currentRows()
         // Alpha/symbols stretch to the same total height (number row
@@ -479,8 +672,7 @@ class KeyboardView(context: Context) : View(context) {
         // (0.62 weight) so the 4 digit rows stay roomy inside the
         // same total; other modes share the height equally.
         val availH = height - barH - gapV * 2
-        val rowWeights = if (mode == KbMode.NUMPAD)
-            floatArrayOf(0.62f, 1f, 1f, 1f, 1f) else null
+        val rowWeights = if (mode == KbMode.NUMPAD) NUMPAD_WEIGHTS else null
         curRowH = if (panel) rowH else availH / rows.size
         var y = if (panel) height - rowH - gapV else barH + gapV
         for ((rowIdx, row) in rows.withIndex()) {
@@ -511,29 +703,49 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     // ---- drawing ----
+    /** Does [top]..[bottom] (content coords, shifted by [dy]) touch the dirty clip? */
+    private fun clipIntersects(top: Float, bottom: Float, dy: Float): Boolean =
+        bottom + dy >= clipBounds.top && top + dy <= clipBounds.bottom
+
     override fun onDraw(canvas: Canvas) {
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
-        // mode switch: content slides up a touch and fades in (180ms)
+        if (!canvas.getClipBounds(clipBounds)) return
+        // Background only where dirty; it never fades/slides.
+        canvas.drawRect(clipBounds.left.toFloat(), clipBounds.top.toFloat(),
+            clipBounds.right.toFloat(), clipBounds.bottom.toFloat(), bgPaint)
+        // Mode switch: content slides up a touch and fades in (180ms).
+        // The fade scales paint alphas directly — no full-size
+        // saveLayerAlpha layer on a 2 GB device (M7).
         val modeP = animProgress(modeAnimStart, 180)
-        val saved = canvas.save()
-        if (modeP < 1f) {
-            canvas.translate(0f, (1f - modeP) * 14f * density)
-            canvas.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(),
-                (90 + 165 * modeP).toInt())
+        modeAlpha = if (modeP < 1f) (90 + 165 * modeP).toInt() else 255
+        if (modeAlpha < 255) {
+            for (i in fadePaints.indices) {
+                fadeBaseAlphas[i] = fadePaints[i].alpha
+                fadePaints[i].alpha = fadeBaseAlphas[i] * modeAlpha / 255
+            }
         }
+        val dy = if (modeP < 1f) (1f - modeP) * 14f * density else 0f
+        val saved = canvas.save()
+        if (dy != 0f) canvas.translate(0f, dy)
+        // Skip whole sections outside the dirty region: an animation
+        // frame for one key must not redraw the emoji grid / bar.
         if (mode == KbMode.EMOJI) {
-            drawEmojiTabs(canvas)
-            drawEmojiGrid(canvas)
+            if (clipIntersects(0f, barH, dy)) drawEmojiTabs(canvas)
+            if (clipIntersects(emojiGridTop(), emojiGridBottom(), dy)) drawEmojiGrid(canvas)
         } else if (mode == KbMode.CLIPBOARD) {
-            drawClipboardHeader(canvas)
-            drawClipboardList(canvas)
-        } else {
+            if (clipIntersects(0f, barH, dy)) drawClipboardHeader(canvas)
+            if (clipIntersects(clipListTop(), clipListBottom(), dy)) drawClipboardList(canvas)
+        } else if (clipIntersects(0f, barH, dy)) {
             // Gboard-style: toolbar while idle, suggestions while typing.
             if (toolbarVisible()) drawToolbar(canvas)
             else if (settings.suggestionBarOn) drawSuggestionBar(canvas)
         }
         if (placed.isEmpty()) layoutKeys()
-        for (p in placed) drawKey(canvas, p)
+        for (p in placed) {
+            val r = p.rect
+            if (r.bottom + dy < clipBounds.top || r.top + dy > clipBounds.bottom ||
+                r.right < clipBounds.left || r.left > clipBounds.right) continue
+            drawKey(canvas, p)
+        }
         if (altPopup.isNotEmpty()) {
             val popP = animProgress(popupAnimStart, 140)
             val sc = canvas.save()
@@ -556,16 +768,22 @@ class KeyboardView(context: Context) : View(context) {
             val cx = previewRect.centerX(); val cy = previewRect.centerY()
             val sc = canvas.save()
             canvas.scale(scale, scale, cx, cy)
-            previewPaint.alpha = (120 + 135 * pp).toInt()
-            previewTextPaint.alpha = (120 + 135 * pp).toInt()
+            val prevBgAlpha = previewPaint.alpha
+            val prevTextAlpha = previewTextPaint.alpha
+            previewPaint.alpha = prevBgAlpha * (120 + 135 * pp).toInt() / 255
+            previewTextPaint.alpha = prevTextAlpha * (120 + 135 * pp).toInt() / 255
             canvas.drawRoundRect(previewRect, corner * 1.4f, corner * 1.4f, previewPaint)
             val ty = cy - (previewTextPaint.descent() + previewTextPaint.ascent()) / 2
             canvas.drawText(previewText!!, cx, ty, previewTextPaint)
-            previewPaint.alpha = 255; previewTextPaint.alpha = 255
+            previewPaint.alpha = prevBgAlpha; previewTextPaint.alpha = prevTextAlpha
             canvas.restoreToCount(sc)
         }
         if (tonePopup.isNotEmpty()) drawTonePopup(canvas)
         canvas.restoreToCount(saved)
+        if (modeAlpha < 255) {
+            for (i in fadePaints.indices) fadePaints[i].alpha = fadeBaseAlphas[i]
+            modeAlpha = 255
+        }
     }
 
     private fun drawTonePopup(canvas: Canvas) {
@@ -587,6 +805,10 @@ class KeyboardView(context: Context) : View(context) {
             pressedKeys.contains(p) -> keyPressPaint
             action == "ENTER" -> accentPaint
             action == "SHIFT" && shiftState > 0 -> accentPaint
+            // Quick-row digits (PADQ0..9) are digit keys, not special
+            // keys; an empty action is a plain key too. Only real
+            // functional keys and pad operators get the special colour.
+            action.isEmpty() || action.startsWith("PADQ") -> keyPaint
             action.length > 1 || action in "+-*/%" -> specialPaint
             else -> keyPaint
         }
@@ -603,19 +825,21 @@ class KeyboardView(context: Context) : View(context) {
             if (rel != null) {
                 val rp = animProgress(rel, 160)
                 if (rp < 1f) {
-                    keyPressPaint.alpha = ((1f - rp) * 255).toInt()
+                    val prevAlpha = keyPressPaint.alpha
+                    keyPressPaint.alpha = (prevAlpha * (1f - rp)).toInt()
                     canvas.drawRoundRect(r, corner, corner, keyPressPaint)
-                    keyPressPaint.alpha = 255
-                }
+                    keyPressPaint.alpha = prevAlpha
+                } else releaseStart.remove(p) // expired: don't retain (M2)
             }
         }
         // shift state transition: accent wash fades in/out
         if (action == "SHIFT") {
             val sp = animProgress(shiftAnimStart, 160)
             if (sp < 1f && shiftState == 0) {
-                accentPaint.alpha = ((1f - sp) * 200).toInt()
+                val prevAlpha = accentPaint.alpha
+                accentPaint.alpha = (prevAlpha * (1f - sp) * 200 / 255).toInt()
                 canvas.drawRoundRect(r, corner, corner, accentPaint)
-                accentPaint.alpha = 255
+                accentPaint.alpha = prevAlpha
             }
         }
         // functional keys get crisp vector icons, never emoji glyphs
@@ -631,7 +855,7 @@ class KeyboardView(context: Context) : View(context) {
             Icons.draw(
                 canvas, icon, p.rect.centerX(), p.rect.centerY(),
                 26f * density,
-                if (dark) 0xFF101114.toInt() else theme.text,
+                fadeColor(if (dark) 0xFF101114.toInt() else theme.text),
                 filled = action == "SHIFT" && shiftState > 0
             )
             if (action == "SHIFT" && shiftState == 2) {
@@ -655,14 +879,14 @@ class KeyboardView(context: Context) : View(context) {
             action == "PADLANG" -> if (padBanglaDigits()) "123" else "১২৩"
             action.startsWith("PADQ") -> {
                 val d = action[4] - '0'
-                if (padBanglaDigits()) d.toString() else BN_DIGITS[d].toString()
+                if (padBanglaDigits()) DIGIT_STRINGS[d] else BN_DIGIT_STRINGS[d]
             }
             // BN mode: number row / digit keys show Bangla digits and
             // the punctuation key shows dari — show == insert. On the
             // pad, digits follow the pad's own script toggle.
             action.length == 1 && action[0].isDigit() &&
                 (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode) ->
-                BN_DIGITS[action[0] - '0'].toString()
+                BN_DIGIT_STRINGS[action[0] - '0']
             dariShown() && action == "." -> "।"
             else -> if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0)
                 p.key.upperLabel else p.key.label
@@ -741,9 +965,10 @@ class KeyboardView(context: Context) : View(context) {
             barTextPaint.color = accentColor
             barTextPaint.isFakeBoldText = true
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-            barTextPaint.alpha = barAlpha
+            val prevAlpha = barTextPaint.alpha
+            barTextPaint.alpha = prevAlpha * barAlpha / 255
             canvas.drawText(composingPreview, width / 2f, ty, barTextPaint)
-            barTextPaint.alpha = 255
+            barTextPaint.alpha = prevAlpha
             barTextPaint.isFakeBoldText = false
         } else if (suggestions.isNotEmpty()) {
             // Current typed word in the MIDDLE, suggestions on both sides.
@@ -751,7 +976,7 @@ class KeyboardView(context: Context) : View(context) {
             val slotW = width / 3f
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
             // slot -> suggestion index: left=1, center=0 (typed), right=2
-            val slotIndex = intArrayOf(1, 0, 2)
+            val slotIndex = SLOT_INDEX
             // Both dividers are always drawn symmetrically around the centered
             // current word, even when there are no side suggestions.
             canvas.drawLine(slotW, barH * 0.25f, slotW, barH * 0.75f, dividerPaint)
@@ -761,9 +986,10 @@ class KeyboardView(context: Context) : View(context) {
                 if (i >= suggestions.size) continue
                 barTextPaint.color = if (i == 0) theme.text else theme.muted
                 barTextPaint.isFakeBoldText = i == 0
-                barTextPaint.alpha = barAlpha
+                val prevAlpha = barTextPaint.alpha
+                barTextPaint.alpha = prevAlpha * barAlpha / 255
                 canvas.drawText(suggestions[i], slotW * slot + slotW / 2, ty, barTextPaint)
-                barTextPaint.alpha = 255
+                barTextPaint.alpha = prevAlpha
             }
             barTextPaint.isFakeBoldText = false
         }
@@ -773,17 +999,19 @@ class KeyboardView(context: Context) : View(context) {
     // Icons only, no text names under them (user request).
     private class ToolbarItem(val id: String, val icon: KbIcon)
 
-    private fun toolbarItems(): List<ToolbarItem> {
-        val items = ArrayList<ToolbarItem>(6)
-        if (settings.clipboardOn)
-            items.add(ToolbarItem("CLIP", KbIcon.CLIPBOARD))
-        items.add(ToolbarItem("SETTINGS", KbIcon.SETTINGS))
-        items.add(ToolbarItem("THEME", KbIcon.THEME))
-        items.add(ToolbarItem("EMOJI", KbIcon.EMOJI))
-        items.add(ToolbarItem("MIC", KbIcon.MIC))
-        items.add(ToolbarItem("NUMPAD", KbIcon.HASH)) // drawn as "123" icon
-        return items
-    }
+    // Prebuilt once: drawToolbar/handleDown allocate nothing.
+    private val toolbarWithClip = listOf(
+        ToolbarItem("CLIP", KbIcon.CLIPBOARD),
+        ToolbarItem("SETTINGS", KbIcon.SETTINGS),
+        ToolbarItem("THEME", KbIcon.THEME),
+        ToolbarItem("EMOJI", KbIcon.EMOJI),
+        ToolbarItem("MIC", KbIcon.MIC),
+        ToolbarItem("NUMPAD", KbIcon.HASH) // drawn as "123" icon
+    )
+    private val toolbarNoClip = toolbarWithClip.drop(1)
+
+    private fun toolbarItems(): List<ToolbarItem> =
+        if (settings.clipboardOn) toolbarWithClip else toolbarNoClip
 
     private fun toolbarVisible(): Boolean =
         settings.toolbarOn && suggestions.isEmpty() && composingPreview.isEmpty() &&
@@ -795,13 +1023,12 @@ class KeyboardView(context: Context) : View(context) {
         for ((i, item) in items.withIndex()) {
             val cx = slotW * i + slotW / 2
             if (i == toolbarPressed) {
-                canvas.drawRoundRect(
-                    RectF(slotW * i + 4f * density, 4f * density,
-                        slotW * (i + 1) - 4f * density, barH - 4f * density),
-                    corner, corner, keyPaint)
+                scratchRect.set(slotW * i + 4f * density, 4f * density,
+                    slotW * (i + 1) - 4f * density, barH - 4f * density)
+                canvas.drawRoundRect(scratchRect, corner, corner, keyPaint)
             }
             val active = item.id == "NUMPAD" && mode == KbMode.NUMPAD
-            val color = if (active) accentColor else theme.text
+            val color = fadeColor(if (active) accentColor else theme.text)
             // icons only, centred in the bar; number pad is the
             // written "123" digits icon, not a hash
             if (item.id == "NUMPAD") {
@@ -850,10 +1077,10 @@ class KeyboardView(context: Context) : View(context) {
             canvas.drawText(clearLabel, width - 52f * density, ty, barTextPaint)
             Icons.draw(canvas, KbIcon.TRASH,
                 width - 52f * density - barTextPaint.measureText(clearLabel) - 14f * density,
-                barH / 2, 19f * density, theme.muted)
+                barH / 2, 19f * density, fadeColor(theme.muted))
         }
         Icons.draw(canvas, KbIcon.CLOSE, width - 24f * density, barH / 2,
-            20f * density, theme.text)
+            20f * density, fadeColor(theme.text))
         barTextPaint.textAlign = Paint.Align.CENTER
     }
 
@@ -874,7 +1101,8 @@ class KeyboardView(context: Context) : View(context) {
         for ((i, item) in clipboardItems.withIndex()) {
             val y = top + 4f * density + i * rh - clipScrollY
             if (y + rh < top || y > bottom) continue
-            val rect = RectF(10f * density, y + 3f * density,
+            val rect = scratchRect
+            rect.set(10f * density, y + 3f * density,
                 width - 10f * density, y + rh - 3f * density)
             canvas.drawRoundRect(rect, corner, corner,
                 if (i == clipPressedIndex) keyPressPaint else keyPaint)
@@ -902,13 +1130,13 @@ class KeyboardView(context: Context) : View(context) {
         for (i in 0 until tabs) {
             val cx = tabW * i + tabW / 2
             if (i == emojiCategory) {
-                canvas.drawRoundRect(
-                    RectF(tabW * i + 4f * density, 6f * density, tabW * (i + 1) - 4f * density, barH - 6f * density),
-                    corner, corner, keyPaint)
+                scratchRect.set(tabW * i + 4f * density, 6f * density,
+                    tabW * (i + 1) - 4f * density, barH - 6f * density)
+                canvas.drawRoundRect(scratchRect, corner, corner, keyPaint)
             }
             Icons.draw(
                 canvas, TAB_ICONS[i], cx, barH / 2, 24f * density,
-                if (i == emojiCategory) accentColor else theme.muted
+                fadeColor(if (i == emojiCategory) accentColor else theme.muted)
             )
         }
     }
@@ -944,13 +1172,12 @@ class KeyboardView(context: Context) : View(context) {
                 if (idx >= list.size) break
                 val cx = col * cellW + cellW / 2
                 if (idx == emojiPressedIndex) {
-                    canvas.drawRoundRect(
-                        RectF(col * cellW + 3f * density, y + 3f * density,
-                            (col + 1) * cellW - 3f * density, y + cellH - 3f * density),
-                        corner, corner, keyPressPaint)
+                    scratchRect.set(col * cellW + 3f * density, y + 3f * density,
+                        (col + 1) * cellW - 3f * density, y + cellH - 3f * density)
+                    canvas.drawRoundRect(scratchRect, corner, corner, keyPressPaint)
                 }
                 canvas.drawText(list[idx], cx, y + cellH / 2 + ty0, emojiPaint)
-                if (EmojiData.toneVariants.containsKey(list[idx])) {
+                if (EmojiData.hasToneVariants(list[idx])) {
                     // small dot = long-press for skin tones
                     canvas.drawCircle((col + 1) * cellW - 7f * density, y + cellH - 7f * density,
                         2.2f * density, accentPaint)
@@ -1060,8 +1287,8 @@ class KeyboardView(context: Context) : View(context) {
                 if (key.action.startsWith("PADQ")) {
                     // quick row inserts the other script's digit directly
                     val d = key.action[4] - '0'
-                    l.onText(if (padBanglaDigits()) d.toString()
-                        else BN_DIGITS[d].toString())
+                    l.onText(if (padBanglaDigits()) DIGIT_STRINGS[d]
+                        else BN_DIGIT_STRINGS[d])
                     return
                 }
                 var text = key.action
@@ -1070,7 +1297,7 @@ class KeyboardView(context: Context) : View(context) {
                     if (shiftState == 1) { shiftState = 0; invalidate() }
                 } else if (text.length == 1 && text[0].isDigit() &&
                     (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode)) {
-                    text = BN_DIGITS[text[0] - '0'].toString() // show == insert
+                    text = BN_DIGIT_STRINGS[text[0] - '0'] // show == insert
                 } else if (dariShown() && text == ".") {
                     text = "।" // dari; long-press gives "." (see alternates)
                 }
@@ -1087,9 +1314,12 @@ class KeyboardView(context: Context) : View(context) {
         if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0) text = p.key.upperLabel
         else if (text.length == 1 && text[0].isDigit() &&
             (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode))
-            text = BN_DIGITS[text[0] - '0'].toString()
+            text = BN_DIGIT_STRINGS[text[0] - '0']
         else if (dariShown() && text == ".") text = "।"
-        previewText = listener?.previewText(text) ?: text
+        val shown = listener?.previewText(text) ?: text
+        // A preview is one glyph / a short transliteration tail;
+        // never store or draw an unbounded string in the bubble.
+        previewText = if (shown.length <= 32) shown else shown.takeLast(32)
         previewPointerId = pointerId
         previewAnimStart = nowMs(); kickAnimation()
         movePreview(p, x)
@@ -1100,9 +1330,9 @@ class KeyboardView(context: Context) : View(context) {
         val h = rowH * 1.18f
         val cx = x.coerceIn(w / 2 + gapH, width - w / 2 - gapH)
         val bottom = (p.rect.top - gapV).coerceAtLeast(barH + h)
-        val old = RectF(previewRect)
+        oldPreviewRect.set(previewRect)
         previewRect.set(cx - w / 2, bottom - h, cx + w / 2, bottom)
-        invalidateRect(old); invalidateRect(previewRect)
+        invalidateRect(oldPreviewRect); invalidateRect(previewRect)
     }
 
     private fun hidePreview(pointerId: Int) {
@@ -1144,13 +1374,14 @@ class KeyboardView(context: Context) : View(context) {
                 }
                 suggestions.isNotEmpty() && composingPreview.isEmpty() -> {
                     val slot = (x / (width / 3f)).toInt().coerceIn(0, 2)
-                    val idx = intArrayOf(1, 0, 2)[slot]
+                    val idx = SLOT_INDEX[slot]
                     if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
                 }
             }
             return
         }
         if (mode == KbMode.CLIPBOARD && y < clipListBottom()) {
+            if (clipTouchActive) return // one tracked pointer only
             clipTouchActive = true
             clipPointerId = pointerId
             clipTouchStartY = y
@@ -1161,6 +1392,7 @@ class KeyboardView(context: Context) : View(context) {
             clipPressedIndex = if (idx in clipboardItems.indices) idx else -1
             if (clipPressedIndex >= 0) {
                 val item = clipboardItems[clipPressedIndex]
+                clipLongPress?.let { handler.removeCallbacks(it) }
                 clipLongPress = Runnable {
                     clipLongPressed = true
                     listener?.onClipboardDelete(item) // service pushes new list
@@ -1171,6 +1403,7 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         if (mode == KbMode.EMOJI && y < emojiGridBottom()) {
+            if (emojiTouchActive) return // one tracked pointer only
             stopFling()
             emojiTouchActive = true
             emojiPointerId = pointerId
@@ -1185,10 +1418,11 @@ class KeyboardView(context: Context) : View(context) {
             // long-press a people/hand emoji -> skin-tone picker
             if (emojiPressedIndex >= 0) {
                 val base = list[emojiPressedIndex]
-                val variants = EmojiData.toneVariants[base]
+                val variants = EmojiData.toneVariantsFor(base)
                 if (variants != null) {
                     val cellCx = col * emojiCellW() + emojiCellW() / 2
                     val cellTop = emojiGridTop() + row * emojiCellH() - emojiScrollY
+                    toneLongPress?.let { handler.removeCallbacks(it) }
                     toneLongPress = Runnable {
                         val all = listOf(base) + variants
                         val cols = minOf(6, all.size)
@@ -1219,20 +1453,37 @@ class KeyboardView(context: Context) : View(context) {
         pressStart[p] = nowMs(); releaseStart.remove(p); kickAnimation()
         invalidateRect(p.rect)
         showPreview(pointerId, p, x)
-        if (p.key.action == "SPACE") {
+        // Space tracking: only the first space pointer is tracked for
+        // swipe; a second thumb on space is a plain tap. On the
+        // number pad the space is deferred to touch-up (M12): a
+        // numeric field may reject it, so a swipe must never ask for
+        // a deletion of a space that was never inserted.
+        var deferSpace = false
+        if (p.key.action == "SPACE" && spacePointerId < 0) {
             spacePointerId = pointerId
             spaceStartX = x
             spaceStepsSent = 0
             spaceSwiped = false
+            spaceDeferred = mode == KbMode.NUMPAD
+            deferSpace = spaceDeferred
         }
         // fire immediately on touch-down: zero perceived typing lag
-        // (a space swipe later takes the space back — see handleMove)
-        fireKey(p.key)
+        // (a space swipe later takes the space back — see handleMove;
+        // deferred pad space fires on touch-up instead, see handleUp)
+        if (!deferSpace) fireKey(p.key)
         if (p.key.action == "DEL") {
+            // C1: never overwrite a live repeat runnable — a second
+            // finger on DEL first cancels the previous repeat, so no
+            // orphaned runnable can keep deleting after touch-up.
+            stopRepeat()
+            repeatPointerId = pointerId
             val startTime = System.currentTimeMillis()
             var interval = 45L
-            repeatRunnable = object : Runnable {
+            val repeat = object : Runnable {
                 override fun run() {
+                    // Stale/orphaned repeats must not delete or reschedule.
+                    if (repeatRunnable !== this || repeatPointerId != pointerId ||
+                        pointerKeys[pointerId]?.key?.action != "DEL") return
                     val held = System.currentTimeMillis() - startTime
                     if (held > 1500) {
                         listener?.onBackspaceWord() // long hold: delete whole words
@@ -1244,7 +1495,8 @@ class KeyboardView(context: Context) : View(context) {
                     }
                 }
             }
-            handler.postDelayed(repeatRunnable!!, 350)
+            repeatRunnable = repeat
+            handler.postDelayed(repeat, 350)
         } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
             // ?123 opens the symbols layout only (tap or long-press);
             // the number pad opens from the toolbar 123 icon or
@@ -1253,8 +1505,7 @@ class KeyboardView(context: Context) : View(context) {
             longPressRunnable = Runnable {
                 if (pointerKeys[pointerId] != p) return@Runnable
                 // BN punctuation key inserts dari; "." is its first alternate
-                val alts = if (banglaMode && p.key.action == ".")
-                    listOf(".", ",", "?", "!", ";", ":", "'", "\"", "-", "…")
+                val alts = if (banglaMode && p.key.action == ".") DARI_ALTS
                 else p.key.alternates
                 val pw = minOf(width / alts.size.toFloat(), 52f * density)
                 var startX = (p.rect.centerX() - pw * alts.size / 2)
@@ -1276,6 +1527,9 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun handleUp(pointerId: Int, x: Float, y: Float, cancelled: Boolean) {
+        // Pointer up always ends its own DEL repeat (C1), even if the
+        // layout changed under the finger and pointerKeys was cleared.
+        stopRepeatFor(pointerId)
         hidePreview(pointerId)
         if (toolbarPressed >= 0) {
             toolbarPressed = -1
@@ -1283,11 +1537,21 @@ class KeyboardView(context: Context) : View(context) {
         }
         if (pointerId == spacePointerId) {
             spacePointerId = -1
-            if (spaceSwiped) {
+            if (spaceDeferred) {
+                // Pad space was never inserted on touch-down (M12):
+                // a tap (or a swipe that returned to centre) inserts
+                // it now; a real swipe inserts nothing and deletes
+                // nothing, so a rejected space can't eat a digit.
+                if (!cancelled && (!spaceSwiped || spaceStepsSent == 0))
+                    listener?.onSpace()
+                spaceDeferred = false
+                if (spaceSwiped) { spaceSwiped = false; invalidate() }
+            } else if (spaceSwiped) {
                 // swiped back to centre: restore the taken-back space
                 if (!cancelled && spaceStepsSent == 0) listener?.onText(" ")
                 spaceSwiped = false; invalidate()
             }
+            spaceStepsSent = 0
         }
         if (mode == KbMode.CLIPBOARD && clipTouchActive && pointerId == clipPointerId) {
             clipLongPress?.let { handler.removeCallbacks(it) }
@@ -1313,9 +1577,11 @@ class KeyboardView(context: Context) : View(context) {
         }
         val p = pointerKeys.remove(pointerId)
         if (p != null) {
-            if (p.key.action == "DEL") repeatRunnable?.let { handler.removeCallbacks(it) }
             pressedKeys.remove(p)
-            pressStart.remove(p); releaseStart[p] = nowMs(); kickAnimation()
+            pressStart.remove(p)
+            // Only animate release for a key still in the current
+            // layout; a stale Placed would leak in releaseStart (M2).
+            if (placed.contains(p)) { releaseStart[p] = nowMs(); kickAnimation() }
             invalidateRect(p.rect)
         }
         if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
@@ -1406,8 +1672,11 @@ class KeyboardView(context: Context) : View(context) {
                             val first = !spaceSwiped
                             spaceSwiped = true
                             spaceStepsSent = steps
-                            // first step takes back the touch-down space
-                            listener?.onCursorMove(delta, first)
+                            // First step takes back the touch-down
+                            // space — but only if one was committed.
+                            // Deferred pad space was not (M12), so
+                            // the cursor move deletes nothing.
+                            listener?.onCursorMove(delta, first && !spaceDeferred)
                             invalidate()
                         }
                     }
@@ -1433,15 +1702,10 @@ class KeyboardView(context: Context) : View(context) {
                 handleUp(event.getPointerId(i), event.getX(i), event.getY(i), false)
             }
             MotionEvent.ACTION_CANCEL -> {
-                longPressRunnable?.let { handler.removeCallbacks(it) }
-                repeatRunnable?.let { handler.removeCallbacks(it) }
-                altPopup = emptyList(); altSelected = -1; altPointerId = -1
-                pointerKeys.clear(); pressedKeys.clear(); emojiPressedIndex = -1
-                emojiTouchActive = false; emojiPointerId = -1; tonePopup = emptyList(); toneSelected = -1
-                toneLongPress?.let { handler.removeCallbacks(it) }; toneLongPress = null
-                clipLongPress?.let { handler.removeCallbacks(it) }; clipLongPress = null
-                clipTouchActive = false; clipPointerId = -1; clipPressedIndex = -1
-                spacePointerId = -1; spaceSwiped = false; toolbarPressed = -1
+                // Everything transient stops, preview included: DEL
+                // repeat, long-press timers, popups, pressed state,
+                // space swipe and emoji fling (C1/M3).
+                cancelTouchState()
                 stopFling()
                 invalidate()
             }
@@ -1449,13 +1713,21 @@ class KeyboardView(context: Context) : View(context) {
         return true
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this && visibility != VISIBLE) dismissPopups()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != VISIBLE) dismissPopups()
+    }
+
     override fun onDetachedFromWindow() {
+        // dismissPopups stops DEL repeat, fling, animation, preview
+        // and every pending timer; also drop the emoji tone index.
         dismissPopups()
-        longPressRunnable?.let { handler.removeCallbacks(it) }
-        repeatRunnable?.let { handler.removeCallbacks(it) }
-        toneLongPress?.let { handler.removeCallbacks(it) }
-        clipLongPress?.let { handler.removeCallbacks(it) }
-        stopFling()
+        EmojiData.releaseToneCache()
         super.onDetachedFromWindow()
     }
 }
