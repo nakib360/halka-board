@@ -1,13 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- No <subtype> declared on purpose: the system input-method picker
+     then shows only "HalkaBoard", with no "English (United States)"
+     style subtype label next to it. EN/BN switching is handled
+     inside the keyboard itself, so no subtype is needed. -->
 <input-method xmlns:android="http://schemas.android.com/apk/res/android"
     android:settingsActivity="com.nakib.halkaboard.MainActivity"
-    android:supportsSwitchingToNextInputMethod="true">
-    <subtype
-        android:label="English"
-        android:imeSubtypeLocale="en_US"
-        android:imeSubtypeMode="keyboard" />
-    <subtype
-        android:label="বাংলা (Avro)"
-        android:imeSubtypeLocale="bn_BD"
-        android:imeSubtypeMode="keyboard" />
-</input-method>
+    android:supportsSwitchingToNextInputMethod="true" />
