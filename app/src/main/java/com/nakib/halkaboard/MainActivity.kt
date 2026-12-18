@@ -381,8 +381,13 @@ class MainActivity : Activity() {
         ) { current = current.copy(gapPct = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
-            IconKind.HASH, "সংখ্যার সারি", "Number row (1–0 on top)", current.numberRowOn
+            IconKind.HASH, "সংখ্যার সারি", "Number row (1–0 on top, off by default)", current.numberRowOn
         ) { current = current.copy(numberRowOn = it); persist() })
+        card.addView(divider())
+        card.addView(toggleRow(
+            IconKind.HASH, "নাম্বার প্যাড অটো-খুলবে",
+            "Open number pad in number/phone fields", current.autoNumberPadOn
+        ) { current = current.copy(autoNumberPadOn = it); persist() })
         parent.addView(card)
     }
 

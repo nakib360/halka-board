@@ -22,7 +22,8 @@ data class KbSettings(
     val previewOn: Boolean = true,
     val animationsOn: Boolean = true,
     val suggestionBarOn: Boolean = true,
-    val numberRowOn: Boolean = true,
+    val numberRowOn: Boolean = false,
+    val autoNumberPadOn: Boolean = true,
     val doubleSpacePeriodOn: Boolean = true,
     val autoCapitalizeOn: Boolean = true,
     val toolbarOn: Boolean = true,
@@ -57,7 +58,8 @@ data class KbSettings(
                 previewOn = p.getBoolean("preview_on", true),
                 animationsOn = p.getBoolean("animations_on", true),
                 suggestionBarOn = p.getBoolean("suggestion_bar_on", true),
-                numberRowOn = p.getBoolean("number_row_on", true),
+                numberRowOn = p.getBoolean("number_row_on", false),
+                autoNumberPadOn = p.getBoolean("auto_number_pad_on", true),
                 doubleSpacePeriodOn = p.getBoolean("double_space_period_on", true),
                 autoCapitalizeOn = p.getBoolean("auto_capitalize_on", true),
                 toolbarOn = p.getBoolean("toolbar_on", true),
@@ -81,6 +83,7 @@ data class KbSettings(
                 .putBoolean("animations_on", s.animationsOn)
                 .putBoolean("suggestion_bar_on", s.suggestionBarOn)
                 .putBoolean("number_row_on", s.numberRowOn)
+                .putBoolean("auto_number_pad_on", s.autoNumberPadOn)
                 .putBoolean("double_space_period_on", s.doubleSpacePeriodOn)
                 .putBoolean("auto_capitalize_on", s.autoCapitalizeOn)
                 .putBoolean("toolbar_on", s.toolbarOn)

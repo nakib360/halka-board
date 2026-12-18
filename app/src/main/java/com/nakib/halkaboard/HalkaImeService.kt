@@ -25,6 +25,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     private var keyboardView: KeyboardView? = null
     private var banglaMode = false
+    // Field identity for auto-pad: manual ABC/123 switch is respected
+    // until the user moves to a different field.
+    private var lastFieldKey: String? = null
+    private var sensitiveField = false // password field: no suggestions/clip learning
     private val composing = StringBuilder() // roman letters in Bangla mode
     private val currentWord = StringBuilder() // english word for suggestions
     private var vibrator: Vibrator? = null
@@ -108,8 +112,38 @@ class HalkaImeService : InputMethodService(), KeyListener {
         val action = info?.imeOptions?.and(EditorInfo.IME_MASK_ACTION) ?: EditorInfo.IME_ACTION_NONE
         val noEnterAction = (info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0
         keyboardView?.setEnterAction(if (noEnterAction) EditorInfo.IME_ACTION_NONE else action)
+        // Auto-select layout by field type: number (incl. numeric
+        // password), phone and datetime fields open the number pad;
+        // text fields (incl. text password) get letters. A manual
+        // ABC/123 switch is respected until the field changes.
+        val inputType = info?.inputType ?: 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val numericField = inputClass == InputType.TYPE_CLASS_NUMBER ||
+            inputClass == InputType.TYPE_CLASS_PHONE ||
+            inputClass == InputType.TYPE_CLASS_DATETIME
+        sensitiveField = numericField &&
+            variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD ||
+            inputClass == InputType.TYPE_CLASS_TEXT && (
+                variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+        val fieldKey = listOf(
+            info?.packageName, info?.fieldId, inputType, info?.imeOptions,
+            info?.hintText, info?.label
+        ).joinToString("|")
+        if (fieldKey != lastFieldKey) {
+            lastFieldKey = fieldKey
+            if (numericField && settings.autoNumberPadOn) {
+                if (keyboardView?.mode != KbMode.NUMPAD)
+                    keyboardView?.setMode(KbMode.NUMPAD)
+            } else if (keyboardView?.mode == KbMode.NUMPAD) {
+                keyboardView?.setMode(KbMode.ALPHA)
+            }
+        }
+        if (sensitiveField) keyboardView?.setSuggestions(emptyList())
         // seed current word from text before cursor so suggestions work mid-word
-        if (!banglaMode) {
+        if (!banglaMode && !sensitiveField) {
             val before = currentInputConnection?.getTextBeforeCursor(32, 0)
             if (!before.isNullOrEmpty()) {
                 var i = before.length
@@ -226,7 +260,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     private fun syncClipboard() {
-        if (!settings.clipboardOn) return
+        if (!settings.clipboardOn || sensitiveField) return
         try {
             val clip = clipboardManager?.primaryClip ?: return
             if (clip.itemCount == 0) return
@@ -257,7 +291,11 @@ class HalkaImeService : InputMethodService(), KeyListener {
             val roman = composing.toString()
             val bn = RustCore.transliterateSafe(roman)
             ic.setComposingText(bn, 1)
-            if (settings.suggestionBarOn) {
+            if (sensitiveField) {
+                // password field: no suggestions, no preview of typed text
+                keyboardView?.setSuggestions(emptyList())
+                keyboardView?.setComposingPreview("")
+            } else if (settings.suggestionBarOn) {
                 // 3-slot bar: transliteration in the center, Bangla
                 // suggestions on the sides; preview must stay empty or
                 // KeyboardView ignores suggestion taps
@@ -290,6 +328,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     // ---------- suggestions (English) ----------
     private fun updateSuggestions() {
+        if (sensitiveField) { keyboardView?.setSuggestions(emptyList()); return }
         if (!settings.suggestionBarOn || banglaMode || currentWord.isEmpty()) {
             keyboardView?.setSuggestions(emptyList())
             return
@@ -313,6 +352,13 @@ class HalkaImeService : InputMethodService(), KeyListener {
         buzz()
         val ic = currentInputConnection ?: return
         lastWasSpace = false
+        if (banglaMode && text.length == 1 && text[0].isDigit()) {
+            // English digits from the number pad's script toggle /
+            // quick row: commit directly, never through Avro composing
+            commitComposing()
+            ic.commitText(text, 1)
+            return
+        }
         if (banglaMode && text.length == 1 &&
             (text[0] in "০১২৩৪৫৬৭৮৯" || text[0] == '।')) {
             // Bangla digits / dari from the number & punctuation keys:
@@ -518,13 +564,6 @@ class HalkaImeService : InputMethodService(), KeyListener {
         Toast.makeText(this,
             (if (banglaMode) "থিম: " else "Theme: ") + KbSettings.THEME_NAMES[next],
             Toast.LENGTH_SHORT).show()
-    }
-
-    override fun onToggleNumberRow() {
-        buzz()
-        settings = settings.copy(numberRowOn = !settings.numberRowOn)
-        KbSettings.save(this, settings)
-        keyboardView?.applySettings(settings) // relayouts + resizes
     }
 
     override fun onVoiceInput() {

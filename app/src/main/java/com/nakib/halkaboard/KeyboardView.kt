@@ -29,7 +29,6 @@ interface KeyListener {
     fun onOpenSettings() {}
     fun onCycleTheme() {}
     fun onVoiceInput() {}
-    fun onToggleNumberRow() {}
     /** Clipboard panel opened: refresh items from the system clipboard. */
     fun onClipboardOpen() {}
     fun onClipboardPaste(text: String) {}
@@ -43,7 +42,7 @@ interface KeyListener {
     fun onCursorMove(steps: Int, removeSpace: Boolean) {}
 }
 
-enum class KbMode { ALPHA, SYMBOLS, EMOJI, CLIPBOARD }
+enum class KbMode { ALPHA, SYMBOLS, EMOJI, CLIPBOARD, NUMPAD }
 
 private class Key(
     val label: String,
@@ -127,6 +126,11 @@ class KeyboardView(context: Context) : View(context) {
     private val barTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFE8EBF0.toInt(); textAlign = Paint.Align.CENTER; textSize = 16f * density
     }
+    private val spaceGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeWidth = 1.75f * density
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val spaceGlyphPath = android.graphics.Path()
     private val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER; textSize = 26f * density
     }
@@ -147,6 +151,10 @@ class KeyboardView(context: Context) : View(context) {
     private var altSelected: Int = -1
     private var altPointerId: Int = -1
     private var symbolPage2 = false
+    // Number pad digit script: null = follow EN/BN mode; the pad's
+    // ১২৩/123 key overrides it until the language toggles.
+    private var padDigitBangla: Boolean? = null
+    private fun padBanglaDigits(): Boolean = padDigitBangla ?: banglaMode
 
     // ---- emoji state ----
     private var emojiCategory = 1 // 0 = Recent, 1..9 = EmojiData categories; start on Smileys
@@ -284,7 +292,10 @@ class KeyboardView(context: Context) : View(context) {
         invalidate()
     }
 
-    private fun totalRows(): Int = if (settings.numberRowOn) 5 else 4
+    // Pad always gets 5 rows (quick row + 4 pad rows) like Ridmik,
+    // even when the alpha number row is off.
+    private fun totalRows(): Int =
+        if (mode == KbMode.NUMPAD || settings.numberRowOn) 5 else 4
 
     private fun updateBarH() {
         barH = if (settings.suggestionBarOn || settings.toolbarOn ||
@@ -294,6 +305,7 @@ class KeyboardView(context: Context) : View(context) {
     fun setBanglaMode(b: Boolean) {
         dismissPopups()
         banglaMode = b
+        padDigitBangla = null // pad digits follow the language again
         layoutKeys() // labels (EN/BN toggle, অভ্র/English space) depend on mode
         modeAnimStart = nowMs(); kickAnimation()
         invalidate()
@@ -410,6 +422,25 @@ class KeyboardView(context: Context) : View(context) {
                 listOf(Key("", "DEL", 1.5f)),
             bottomRow("ABC", "ABC")
         )
+        // Calculator-style number pad (Ridmik-like): operators on the
+        // left, big digit grid, % / digit-script toggle / DEL / ENTER
+        // on the right. Digit labels resolve at draw time (EN/BN).
+        fun padDigit(d: String, alt: String) = Key(d, d, 1.4f, listOf(alt))
+        val NUMPAD_ROWS: List<List<Key>> = listOf(
+            listOf(Key("+", "+", 1.1f, listOf("=")), padDigit("1", "!"),
+                padDigit("2", "@"), padDigit("3", "#"), Key("%", "%", 1.3f)),
+            listOf(Key("-", "-", 1.1f, listOf("_")), padDigit("4", "$"),
+                padDigit("5", "%"), padDigit("6", "^"), Key("123", "PADLANG", 1.3f)),
+            listOf(Key("*", "*", 1.1f, listOf("/")), padDigit("7", "&"),
+                padDigit("8", "*"), padDigit("9", "("), Key("", "DEL", 1.3f)),
+            listOf(Key("ABC", "ABC", 1.1f),
+                Key(".", ".", 1.4f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+                padDigit("0", ")"), Key("", "SPACE", 1.4f), Key("", "ENTER", 1.3f))
+        )
+        // Quick row above the pad: digits in the OTHER script
+        // (action PADQ<d>), like Ridmik's Bangla row over English pad.
+        val NUMPAD_QUICK: List<Key> = (1..9).map { Key(it.toString(), "PADQ$it") } +
+            listOf(Key("0", "PADQ0"))
         val EMOJI_BOTTOM: List<List<Key>> = listOf(
             listOf(
                 Key("ABC", "ABC", 1.6f),
@@ -426,6 +457,7 @@ class KeyboardView(context: Context) : View(context) {
     private fun currentRows(): List<List<Key>> = when (mode) {
         KbMode.ALPHA -> if (settings.numberRowOn) ALPHA_ROWS_NUM else ALPHA_ROWS
         KbMode.SYMBOLS -> if (symbolPage2) SYM2_ROWS else SYM_ROWS
+        KbMode.NUMPAD -> listOf(NUMPAD_QUICK) + NUMPAD_ROWS
         KbMode.EMOJI, KbMode.CLIPBOARD -> EMOJI_BOTTOM
     }
 
@@ -443,7 +475,10 @@ class KeyboardView(context: Context) : View(context) {
         for (row in rows) {
             var totalWeight = 0f
             for (k in row) totalWeight += k.weight
-            val unit = (width - gapH * 2) / maxOf(totalWeight, 10f)
+            // Pad rows span the full width; letter rows keep the
+            // 10-unit grid so the 9-key home row stays inset.
+            val unit = (width - gapH * 2) /
+                if (mode == KbMode.NUMPAD) totalWeight else maxOf(totalWeight, 10f)
             var x = gapH + (width - gapH * 2 - unit * totalWeight) / 2f
             for (key in row) {
                 val w = unit * key.weight
@@ -536,7 +571,7 @@ class KeyboardView(context: Context) : View(context) {
             pressedKeys.contains(p) -> keyPressPaint
             action == "ENTER" -> accentPaint
             action == "SHIFT" && shiftState > 0 -> accentPaint
-            action.length > 1 -> specialPaint
+            action.length > 1 || action in "+-*/%" -> specialPaint
             else -> keyPaint
         }
         // press: key scales down a hair; release: highlight fades out
@@ -588,12 +623,35 @@ class KeyboardView(context: Context) : View(context) {
             }
             return
         }
+        if (action == "SPACE" && mode == KbMode.NUMPAD) {
+            // draw the space glyph by hand (U+2423 may be missing
+            // from the device font): thin bracket, Lucide weight
+            val cx = p.rect.centerX(); val cy = p.rect.centerY()
+            val hw = 13f * density; val hh = 7f * density
+            spaceGlyphPaint.color = theme.text
+            spaceGlyphPath.reset()
+            spaceGlyphPath.moveTo(cx - hw, cy - hh)
+            spaceGlyphPath.lineTo(cx - hw, cy + hh)
+            spaceGlyphPath.lineTo(cx + hw, cy + hh)
+            spaceGlyphPath.lineTo(cx + hw, cy - hh)
+            canvas.drawPath(spaceGlyphPath, spaceGlyphPaint)
+            return
+        }
         val label = when {
             action == "LANG" -> if (banglaMode) "BN" else "EN"
             action == "SPACE" -> if (banglaMode) "অভ্র" else "English"
+            // Number pad: digit-script toggle shows the script it
+            // switches TO; quick row shows the other script's digits.
+            action == "PADLANG" -> if (padBanglaDigits()) "123" else "১২৩"
+            action.startsWith("PADQ") -> {
+                val d = action[4] - '0'
+                if (padBanglaDigits()) d.toString() else BN_DIGITS[d].toString()
+            }
             // BN mode: number row / digit keys show Bangla digits and
-            // the punctuation key shows dari — show == insert.
-            banglaMode && action.length == 1 && action[0].isDigit() ->
+            // the punctuation key shows dari — show == insert. On the
+            // pad, digits follow the pad's own script toggle.
+            action.length == 1 && action[0].isDigit() &&
+                (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode) ->
                 BN_DIGITS[action[0] - '0'].toString()
             banglaMode && action == "." -> "।"
             else -> if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0)
@@ -601,6 +659,8 @@ class KeyboardView(context: Context) : View(context) {
         }
         val tp = if (label.length > 2 && action != "SPACE") smallTextPaint else textPaint
         val oldColor = tp.color
+        val oldSize = tp.textSize
+        if (mode == KbMode.NUMPAD && label.length == 1) tp.textSize = oldSize * 1.35f
         if (action == "SPACE") tp.color = theme.muted
         val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
         canvas.drawText(label, p.rect.centerX(), ty, tp)
@@ -611,6 +671,7 @@ class KeyboardView(context: Context) : View(context) {
             canvas.drawText("›", p.rect.right - 18f * density, ty, tp)
         }
         tp.color = oldColor
+        tp.textSize = oldSize
     }
 
     private fun enterIcon(): KbIcon = when (enterAction) {
@@ -669,13 +730,13 @@ class KeyboardView(context: Context) : View(context) {
         items.add(ToolbarItem("THEME", KbIcon.THEME, "Theme", "থিম"))
         items.add(ToolbarItem("EMOJI", KbIcon.EMOJI, "Emoji", "ইমোজি"))
         items.add(ToolbarItem("MIC", KbIcon.MIC, "Voice", "ভয়েস"))
-        items.add(ToolbarItem("NUMROW", KbIcon.HASH, "Numbers", "সংখ্যা"))
+        items.add(ToolbarItem("NUMPAD", KbIcon.HASH, "Number pad", "নাম্বার প্যাড"))
         return items
     }
 
     private fun toolbarVisible(): Boolean =
         settings.toolbarOn && suggestions.isEmpty() && composingPreview.isEmpty() &&
-            (mode == KbMode.ALPHA || mode == KbMode.SYMBOLS)
+            (mode == KbMode.ALPHA || mode == KbMode.SYMBOLS || mode == KbMode.NUMPAD)
 
     private fun drawToolbar(canvas: Canvas) {
         val items = toolbarItems()
@@ -688,7 +749,7 @@ class KeyboardView(context: Context) : View(context) {
                         slotW * (i + 1) - 4f * density, barH - 4f * density),
                     corner, corner, keyPaint)
             }
-            val active = item.id == "NUMROW" && settings.numberRowOn
+            val active = item.id == "NUMPAD" && mode == KbMode.NUMPAD
             Icons.draw(canvas, item.icon, cx, barH * 0.36f, 20f * density,
                 if (active) accentColor else theme.text)
             barTextPaint.textSize = 9.5f * density
@@ -708,7 +769,7 @@ class KeyboardView(context: Context) : View(context) {
             "SETTINGS" -> listener?.onOpenSettings()
             "THEME" -> listener?.onCycleTheme()
             "MIC" -> listener?.onVoiceInput()
-            "NUMROW" -> listener?.onToggleNumberRow()
+            "NUMPAD" -> setMode(if (mode == KbMode.NUMPAD) KbMode.ALPHA else KbMode.NUMPAD)
         }
     }
 
@@ -938,14 +999,27 @@ class KeyboardView(context: Context) : View(context) {
             "SYM" -> { symbolPage2 = false; setMode(KbMode.SYMBOLS) }
             "SYM2" -> { symbolPage2 = true; layoutKeys(); invalidate() }
             "ABC" -> setMode(KbMode.ALPHA)
+            "PADLANG" -> {
+                padDigitBangla = !padBanglaDigits()
+                modeAnimStart = nowMs(); kickAnimation()
+                invalidate()
+            }
             "EMOJI" -> setMode(KbMode.EMOJI)
             "LANG" -> l.onLanguageToggle()
             else -> {
+                if (key.action.startsWith("PADQ")) {
+                    // quick row inserts the other script's digit directly
+                    val d = key.action[4] - '0'
+                    l.onText(if (padBanglaDigits()) d.toString()
+                        else BN_DIGITS[d].toString())
+                    return
+                }
                 var text = key.action
                 if (mode == KbMode.ALPHA && key.isLetter && shiftState > 0) {
                     text = key.upperLabel
                     if (shiftState == 1) { shiftState = 0; invalidate() }
-                } else if (banglaMode && text.length == 1 && text[0].isDigit()) {
+                } else if (text.length == 1 && text[0].isDigit() &&
+                    (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode)) {
                     text = BN_DIGITS[text[0] - '0'].toString() // show == insert
                 } else if (banglaMode && text == ".") {
                     text = "।" // dari; long-press gives "." (see alternates)
@@ -961,7 +1035,8 @@ class KeyboardView(context: Context) : View(context) {
         }
         var text = p.key.action
         if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0) text = p.key.upperLabel
-        else if (banglaMode && text.length == 1 && text[0].isDigit())
+        else if (text.length == 1 && text[0].isDigit() &&
+            (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode))
             text = BN_DIGITS[text[0] - '0'].toString()
         else if (banglaMode && text == ".") text = "।"
         previewText = listener?.previewText(text) ?: text
@@ -1120,6 +1195,10 @@ class KeyboardView(context: Context) : View(context) {
                 }
             }
             handler.postDelayed(repeatRunnable!!, 350)
+        } else if (p.key.action == "SYM") {
+            // long-press ?123 -> number pad
+            longPressRunnable = Runnable { setMode(KbMode.NUMPAD) }
+            handler.postDelayed(longPressRunnable!!, 400)
         } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
             altPointerId = pointerId
             longPressRunnable = Runnable {
