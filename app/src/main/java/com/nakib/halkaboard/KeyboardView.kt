@@ -1232,11 +1232,10 @@ class KeyboardView(context: Context) : View(context) {
                 }
             }
             handler.postDelayed(repeatRunnable!!, 350)
-        } else if (p.key.action == "SYM") {
-            // long-press ?123 -> number pad
-            longPressRunnable = Runnable { setMode(KbMode.NUMPAD) }
-            handler.postDelayed(longPressRunnable!!, 400)
         } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
+            // ?123 opens the symbols layout only (tap or long-press);
+            // the number pad opens from the toolbar 123 icon or
+            // auto-detect in numeric fields, never from ?123.
             altPointerId = pointerId
             longPressRunnable = Runnable {
                 if (pointerKeys[pointerId] != p) return@Runnable
