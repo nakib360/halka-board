@@ -1155,8 +1155,11 @@ class MainActivity : Activity() {
                     val icons = listOf(KbIcon.CLIPBOARD, KbIcon.SETTINGS, KbIcon.THEME,
                         KbIcon.EMOJI, KbIcon.MIC, KbIcon.HASH)
                     icons.forEachIndexed { i, icon ->
-                        Icons.draw(canvas, icon, w * (i + 0.5f) / icons.size,
-                            cursorY + barH / 2f, min(16.dp().toFloat(), barH * 0.7f), t.muted)
+                        val ix = w * (i + 0.5f) / icons.size
+                        val iy = cursorY + barH / 2f
+                        val isz = min(16.dp().toFloat(), barH * 0.7f)
+                        if (icon == KbIcon.HASH) Icons.drawNumberPad(canvas, ix, iy, isz, t.muted)
+                        else Icons.draw(canvas, icon, ix, iy, isz, t.muted)
                     }
                 }
                 cursorY += barH

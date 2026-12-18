@@ -101,6 +101,32 @@ object Icons {
         canvas.drawPath(paths.getValue(icon), stroke)
         canvas.restore()
     }
+
+    private val digitsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+    }
+    private val boxRect = RectF()
+
+    /**
+     * Number-pad toolbar icon: "123" written inside a thin rounded
+     * box (the Gboard/Ridmik-style digits icon), same 1.75/24 stroke
+     * weight as the Lucide icons, never bold, no label.
+     */
+    fun drawNumberPad(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
+        val w = size * 1.32f
+        val h = size * 0.94f
+        boxRect.set(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
+        stroke.color = color
+        stroke.strokeWidth = STROKE_UNITS / 24f * size
+        val r = size * 0.24f
+        canvas.drawRoundRect(boxRect, r, r, stroke)
+        stroke.strokeWidth = STROKE_UNITS // restore for scaled draws
+        digitsPaint.color = color
+        digitsPaint.textSize = size * 0.54f
+        digitsPaint.letterSpacing = 0.02f
+        val ty = cy - (digitsPaint.descent() + digitsPaint.ascent()) / 2f
+        canvas.drawText("123", cx, ty, digitsPaint)
+    }
 }
 
 /** Tiny SVG path parser: M L H V C S Q T A Z, absolute and relative. */

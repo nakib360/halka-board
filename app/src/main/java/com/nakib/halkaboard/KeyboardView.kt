@@ -757,17 +757,18 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     // ---- toolbar (idle state of the suggestion-bar area) ----
-    private class ToolbarItem(val id: String, val icon: KbIcon, val en: String, val bn: String)
+    // Icons only, no text names under them (user request).
+    private class ToolbarItem(val id: String, val icon: KbIcon)
 
     private fun toolbarItems(): List<ToolbarItem> {
         val items = ArrayList<ToolbarItem>(6)
         if (settings.clipboardOn)
-            items.add(ToolbarItem("CLIP", KbIcon.CLIPBOARD, "Clipboard", "ক্লিপবোর্ড"))
-        items.add(ToolbarItem("SETTINGS", KbIcon.SETTINGS, "Settings", "সেটিংস"))
-        items.add(ToolbarItem("THEME", KbIcon.THEME, "Theme", "থিম"))
-        items.add(ToolbarItem("EMOJI", KbIcon.EMOJI, "Emoji", "ইমোজি"))
-        items.add(ToolbarItem("MIC", KbIcon.MIC, "Voice", "ভয়েস"))
-        items.add(ToolbarItem("NUMPAD", KbIcon.HASH, "Number pad", "নাম্বার প্যাড"))
+            items.add(ToolbarItem("CLIP", KbIcon.CLIPBOARD))
+        items.add(ToolbarItem("SETTINGS", KbIcon.SETTINGS))
+        items.add(ToolbarItem("THEME", KbIcon.THEME))
+        items.add(ToolbarItem("EMOJI", KbIcon.EMOJI))
+        items.add(ToolbarItem("MIC", KbIcon.MIC))
+        items.add(ToolbarItem("NUMPAD", KbIcon.HASH)) // drawn as "123" icon
         return items
     }
 
@@ -787,15 +788,14 @@ class KeyboardView(context: Context) : View(context) {
                     corner, corner, keyPaint)
             }
             val active = item.id == "NUMPAD" && mode == KbMode.NUMPAD
-            Icons.draw(canvas, item.icon, cx, barH * 0.36f, 20f * density,
-                if (active) accentColor else theme.text)
-            barTextPaint.textSize = 9.5f * density
-            barTextPaint.color = if (active) accentColor else theme.muted
-            barTextPaint.isFakeBoldText = false
-            val label = if (banglaMode) item.bn else item.en
-            if (barTextPaint.measureText(label) > slotW - 6f * density)
-                barTextPaint.textSize = 8.5f * density
-            canvas.drawText(label, cx, barH - 5f * density, barTextPaint)
+            val color = if (active) accentColor else theme.text
+            // icons only, centred in the bar; number pad is the
+            // written "123" digits icon, not a hash
+            if (item.id == "NUMPAD") {
+                Icons.drawNumberPad(canvas, cx, barH / 2f, 23f * density, color)
+            } else {
+                Icons.draw(canvas, item.icon, cx, barH / 2f, 23f * density, color)
+            }
         }
     }
 
