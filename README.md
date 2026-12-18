@@ -97,8 +97,12 @@ target, Kotlin compiler 1.9.24 (manual pipeline) — or the Gradle
 wrapper (`./gradlew`, Gradle 8.7, AGP 8.5.2; `gradlew.bat` on
 Windows). The manual scripts are Linux-oriented; on Windows use the
 Gradle/Android Studio path.
-CI (`.github/workflows/ci.yml`) runs Rust fmt/clippy/tests and the
-Android unit tests + debug APK build.
+A CI workflow definition (Rust fmt/clippy/tests + Android unit
+tests/debug APK) is prepared in `.github/workflows/ci.yml`; it is
+not yet active on GitHub. Note: `gradle/wrapper/gradle-wrapper.jar`
+must be present for `./gradlew` to bootstrap — if it is missing
+from your clone, generate the wrapper once with a local Gradle 8.7
+(`gradle wrapper --gradle-version 8.7`).
 
 ```sh
 export HALKABOARD_KEYSTORE_PASSWORD='<your keystore password>'
