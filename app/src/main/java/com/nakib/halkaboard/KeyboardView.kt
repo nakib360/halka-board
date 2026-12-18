@@ -295,10 +295,12 @@ class KeyboardView(context: Context) : View(context) {
         invalidate()
     }
 
-    // Pad always gets 5 rows (quick row + 4 pad rows) like Ridmik,
-    // even when the alpha number row is off.
-    private fun totalRows(): Int =
-        if (mode == KbMode.NUMPAD || settings.numberRowOn) 5 else 4
+    // Overall height is ALWAYS the main (alpha) keyboard height:
+    // 5 rows with the number row on, 4 with it off. The number pad
+    // has 5 rows (quick row + 4 pad rows) but compresses them into
+    // this same total height, so opening the pad never makes the
+    // keyboard taller than the main keyboard.
+    private fun totalRows(): Int = if (settings.numberRowOn) 5 else 4
 
     private fun updateBarH() {
         barH = if (settings.suggestionBarOn || settings.toolbarOn ||
@@ -472,10 +474,21 @@ class KeyboardView(context: Context) : View(context) {
         // on = 5 rows) so switching pages never resizes the window.
         // Emoji/clipboard: bottom row at the very bottom, panel above.
         val panel = mode == KbMode.EMOJI || mode == KbMode.CLIPBOARD
-        curRowH = if (panel) rowH
-            else (height - barH - gapV * 2) / rows.size
+        // Rows always fill exactly the main-keyboard height
+        // (barH + totalRows()*rowH). Pad: quick row is shorter
+        // (0.62 weight) so the 4 digit rows stay roomy inside the
+        // same total; other modes share the height equally.
+        val availH = height - barH - gapV * 2
+        val rowWeights = if (mode == KbMode.NUMPAD)
+            floatArrayOf(0.62f, 1f, 1f, 1f, 1f) else null
+        curRowH = if (panel) rowH else availH / rows.size
         var y = if (panel) height - rowH - gapV else barH + gapV
-        for (row in rows) {
+        for ((rowIdx, row) in rows.withIndex()) {
+            val thisRowH = when {
+                panel -> rowH
+                rowWeights != null -> availH * rowWeights[rowIdx] / rowWeights.sum()
+                else -> curRowH
+            }
             var totalWeight = 0f
             for (k in row) totalWeight += k.weight
             // Pad rows span the full width; letter rows keep the
@@ -485,10 +498,10 @@ class KeyboardView(context: Context) : View(context) {
             var x = gapH + (width - gapH * 2 - unit * totalWeight) / 2f
             for (key in row) {
                 val w = unit * key.weight
-                placed.add(Placed(key, RectF(x + gapH / 2, y + gapV / 2, x + w - gapH / 2, y + curRowH - gapV / 2)))
+                placed.add(Placed(key, RectF(x + gapH / 2, y + gapV / 2, x + w - gapH / 2, y + thisRowH - gapV / 2)))
                 x += w
             }
-            y += curRowH
+            y += thisRowH
         }
     }
 
