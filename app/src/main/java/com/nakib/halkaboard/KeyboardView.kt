@@ -50,6 +50,42 @@ interface KeyListener {
      * space committed on touch-down must be taken back.
      */
     fun onCursorMove(steps: Int, removeSpace: Boolean) {}
+
+    /**
+     * Tracked spacebar-swipe move. The view's gesture model must know
+     * which operations the editor ACTUALLY accepted — a space may be
+     * rejected (numeric field), kept (password field, where the
+     * service must not read the char before the cursor), or cursor
+     * steps may clamp at a text boundary — otherwise returning to
+     * centre / rolling back a cancelled swipe would insert a space
+     * that was never removed or overshoot the original cursor.
+     *
+     * Implementations that can tell must fill [outcome] and set
+     * [CursorMoveOutcome.known]: [CursorMoveOutcome.actualDelta] is
+     * the net cursor movement from the DPAD steps only (excluding
+     * the space deletion itself), [CursorMoveOutcome.spaceRemoved]
+     * whether the touch-down space really was deleted.
+     *
+     * The default delegates to [onCursorMove] and reports the
+     * requested values as assumed-but-unknown; the view then falls
+     * back to reversing exactly the operations it issued, gated by
+     * its consistency checks (no interleaved input / layout change).
+     * [outcome] is a single reused instance: never retain it.
+     */
+    fun onCursorMoveTracked(steps: Int, removeSpace: Boolean,
+                            outcome: CursorMoveOutcome) {
+        outcome.known = false
+        outcome.actualDelta = steps
+        outcome.spaceRemoved = removeSpace
+        onCursorMove(steps, removeSpace)
+    }
+}
+
+/** Reused result holder for [KeyListener.onCursorMoveTracked]. */
+class CursorMoveOutcome {
+    var known: Boolean = false
+    var actualDelta: Int = 0
+    var spaceRemoved: Boolean = false
 }
 
 enum class KbMode { ALPHA, SYMBOLS, EMOJI, CLIPBOARD, NUMPAD }
@@ -87,8 +123,14 @@ class KeyboardView(context: Context) : View(context) {
 
     // toolbar press feedback (index into toolbarItems(), -1 = none)
     private var toolbarPressed = -1
+    private var toolbarPointerId = -1
     // clipboard panel state
     private var clipboardItems: List<String> = emptyList()
+    // Flattened (newline -> space) copy for drawing, built once per
+    // item-list change instead of per frame; dropped on dismiss so
+    // it is not retained while the panel is closed (RAM).
+    private var clipDisplay: List<String> = emptyList()
+    private var clipDisplayDirty = true
     private var clipScrollY = 0f
     private var clipTouchActive = false
     private var clipPointerId = -1
@@ -98,15 +140,34 @@ class KeyboardView(context: Context) : View(context) {
     private var clipPressedIndex = -1
     private var clipLongPress: Runnable? = null
     private var clipLongPressed = false
-    // spacebar swipe-to-move-cursor state
+    // ---- spacebar swipe-to-move-cursor gesture state ----
+    // Explicit model of what was issued vs. what the editor accepted:
+    //  - spaceDeferred: pad space was NOT committed on touch-down, so
+    //    no removal is ever owed for it (M12: a numeric field may
+    //    reject the space; a swipe must never delete a character
+    //    that was never inserted).
+    //  - spaceTargetSteps: finger-derived target offset from centre.
+    //  - spaceNetSteps: net cursor delta believed applied (the
+    //    editor-reported actual when known, else the issued sum).
+    //    Target and net diverge when steps clamp at a boundary;
+    //    moves send (target - net) so the cursor re-converges on the
+    //    finger instead of overshooting on the way back.
+    //  - spaceRemoved: the touch-down space was taken back on the
+    //    first step (reported actual when known, else assumed), so
+    //    exactly one restore is owed at centre / on rollback.
+    //  - spaceConsistent: nothing else edited the text and no layout
+    //    change superseded the gesture since touch-down. Restore and
+    //    rollback run only while consistent — never blind.
     private var spacePointerId = -1
     private var spaceStartX = 0f
-    private var spaceStepsSent = 0
+    private var spaceTargetSteps = 0
+    private var spaceNetSteps = 0
     private var spaceSwiped = false
-    // Number-pad space is committed on touch-UP (not down): a numeric
-    // field may reject the space, and a swipe must then never ask the
-    // service to delete a character that was never inserted (M12).
     private var spaceDeferred = false
+    private var spaceRemoved = false
+    private var spaceConsistent = true
+    private val spaceOutcome = CursorMoveOutcome()
+    private var inDraw = false
     // effective row height for the current mode (symbols stretch to
     // fill the same total height as alpha+number-row)
     private var curRowH = 56f
@@ -401,13 +462,58 @@ class KeyboardView(context: Context) : View(context) {
         if (pointerId == repeatPointerId) stopRepeat()
     }
 
+    private fun resetSpaceGesture() {
+        spacePointerId = -1; spaceStartX = 0f
+        spaceTargetSteps = 0; spaceNetSteps = 0
+        spaceSwiped = false; spaceDeferred = false
+        spaceRemoved = false; spaceConsistent = true
+    }
+
+    /**
+     * Another input edited the text while a space gesture is held:
+     * the editor state the gesture's accounting assumed is gone, so
+     * centre-restore and cancel-rollback must not run (they would
+     * insert/move relative to text they no longer describe). The
+     * swipe itself keeps sending cursor deltas as before.
+     */
+    private fun markSpaceInconsistent() {
+        if (spacePointerId >= 0) spaceConsistent = false
+    }
+
+    /**
+     * Undo a swiped space gesture that is being cancelled (ACTION_
+     * CANCEL, keyboard hidden, layout superseded mid-gesture):
+     * reverse the net cursor delta actually applied, then restore
+     * the touch-down space iff it was really taken back. Runs only
+     * while the gesture is consistent; an interleaved edit means
+     * the displacement is the user's own doing and reversing it
+     * would move the cursor relative to changed text. A gesture
+     * that never swiped is a plain tap: the space committed on
+     * touch-down stays, like every other key that fires on down
+     * (deferred pad space was never inserted, so nothing is owed).
+     * State is cleared before listener calls so a synchronous
+     * callback into the view cannot re-enter the rollback.
+     */
+    private fun rollbackSpaceGesture() {
+        if (spacePointerId < 0 || !spaceSwiped || !spaceConsistent) return
+        val net = spaceNetSteps
+        val restore = spaceRemoved
+        resetSpaceGesture()
+        if (net != 0) listener?.onCursorMoveTracked(-net, false, spaceOutcome)
+        if (restore) listener?.onText(" ")
+    }
+
     /**
      * Forget all in-flight touch state: pending long-press/repeat
      * timers, popups, preview, pressed keys and panel touches.
      * Used on ACTION_CANCEL and whenever the keyboard is hidden, so
      * nothing (above all DEL repeat) can keep running unseen (M3).
+     * A swiped space gesture is rolled back first (see above), so a
+     * cancelled gesture leaves neither a displaced cursor nor a
+     * silently deleted space behind.
      */
     private fun cancelTouchState() {
+        rollbackSpaceGesture()
         stopRepeat()
         longPressRunnable?.let { handler.removeCallbacks(it) }
         longPressRunnable = null
@@ -420,11 +526,12 @@ class KeyboardView(context: Context) : View(context) {
         previewText = null; previewPointerId = -1
         pointerKeys.clear(); pressedKeys.clear()
         pressStart.clear(); releaseStart.clear()
-        toolbarPressed = -1
-        spacePointerId = -1; spaceSwiped = false; spaceDeferred = false
-        spaceStepsSent = 0
+        toolbarPressed = -1; toolbarPointerId = -1
+        resetSpaceGesture()
         emojiTouchActive = false; emojiPointerId = -1; emojiPressedIndex = -1
+        emojiMoved = 0f; emojiVelocity = 0f
         clipTouchActive = false; clipPointerId = -1; clipPressedIndex = -1
+        clipLongPressed = false
     }
 
     /**
@@ -435,9 +542,15 @@ class KeyboardView(context: Context) : View(context) {
     fun dismissPopups() {
         val hadPopup = altPopup.isNotEmpty() || tonePopup.isNotEmpty() ||
             previewText != null
-        cancelTouchState()
+        cancelTouchState() // rolls back a swiped space gesture, if any
         stopFling()
         stopAnimation()
+        // Flattened clipboard strings are only needed while the
+        // panel is up; drop them with the rest of the transient
+        // state (rebuilt lazily on next draw of the panel).
+        if (clipDisplay.isNotEmpty()) {
+            clipDisplay = emptyList(); clipDisplayDirty = true
+        }
         if (hadPopup) invalidate()
     }
 
@@ -480,6 +593,7 @@ class KeyboardView(context: Context) : View(context) {
     /** Clipboard history pushed by the IME service (newest first). */
     fun setClipboardItems(items: List<String>) {
         clipboardItems = items
+        clipDisplayDirty = true
         clipScrollY = clipScrollY.coerceIn(0f, maxClipScroll())
         if (mode == KbMode.CLIPBOARD) invalidate()
     }
@@ -588,6 +702,9 @@ class KeyboardView(context: Context) : View(context) {
         // Suggestion bar slots: left=1, center=0 (typed word), right=2.
         val SLOT_INDEX = intArrayOf(1, 0, 2)
         val DARI_ALTS = listOf(".", ",", "?", "!", ";", ":", "'", "\"", "-", "…")
+        // Keys that never edit text (see fireKey interleave marking).
+        val NON_EDITING_ACTIONS = setOf(
+            "SHIFT", "SYM", "SYM2", "ABC", "EMOJI", "LANG", "PADLANG")
         val NUMPAD_WEIGHTS = floatArrayOf(0.62f, 1f, 1f, 1f, 1f)
         val NUMBER_ROW: List<Key> = listOf(
             Key("1", "1", 1f, listOf("!")), Key("2", "2", 1f, listOf("@")),
@@ -650,6 +767,8 @@ class KeyboardView(context: Context) : View(context) {
         // (action PADQ<d>), like Ridmik's Bangla row over English pad.
         val NUMPAD_QUICK: List<Key> = (1..9).map { Key(it.toString(), "PADQ$it") } +
             listOf(Key("0", "PADQ0"))
+        // Prebuilt: currentRows() must not allocate a list per layout.
+        val NUMPAD_ALL_ROWS: List<List<Key>> = listOf(NUMPAD_QUICK) + NUMPAD_ROWS
         val EMOJI_BOTTOM: List<List<Key>> = listOf(
             listOf(
                 Key("ABC", "ABC", 1.6f),
@@ -666,11 +785,25 @@ class KeyboardView(context: Context) : View(context) {
     private fun currentRows(): List<List<Key>> = when (mode) {
         KbMode.ALPHA -> if (settings.numberRowOn) ALPHA_ROWS_NUM else ALPHA_ROWS
         KbMode.SYMBOLS -> if (symbolPage2) SYM2_ROWS else SYM_ROWS
-        KbMode.NUMPAD -> listOf(NUMPAD_QUICK) + NUMPAD_ROWS
+        KbMode.NUMPAD -> NUMPAD_ALL_ROWS
         KbMode.EMOJI, KbMode.CLIPBOARD -> EMOJI_BOTTOM
     }
 
     private fun layoutKeys() {
+        // A relayout recreates every Placed object. Touch state keyed
+        // by the old objects (pointerKeys/pressedKeys/preview/popups,
+        // a held space swipe whose start X is in old coordinates
+        // after rotation) must not survive it: cancel it first,
+        // rolling back a swiped space gesture while its accounting
+        // still describes the editor. setMode/setBanglaMode already
+        // dismissed touch state before relayout, so this only bites
+        // on applySettings / SYM2 / size change mid-touch. Never
+        // from inside onDraw (listener callbacks during draw).
+        if (!inDraw && (pointerKeys.isNotEmpty() || spacePointerId >= 0 ||
+                altPopup.isNotEmpty() || tonePopup.isNotEmpty() ||
+                previewText != null || emojiTouchActive || clipTouchActive)) {
+            cancelTouchState()
+        }
         placed.clear()
         // Placed objects are recreated below; press/release entries
         // keyed by the old objects must not outlive the layout (M2).
@@ -713,7 +846,13 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        layoutKeys()
+        layoutKeys() // cancels in-flight touch (old coordinates)
+        // A taller viewport (rotation) can leave panel scroll past
+        // the new end, showing a blank grid/list until next scroll.
+        if (mode == KbMode.EMOJI)
+            emojiScrollY = emojiScrollY.coerceIn(0f, maxEmojiScroll())
+        if (mode == KbMode.CLIPBOARD)
+            clipScrollY = clipScrollY.coerceIn(0f, maxClipScroll())
     }
 
     // ---- drawing ----
@@ -723,6 +862,15 @@ class KeyboardView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         if (!canvas.getClipBounds(clipBounds)) return
+        inDraw = true
+        try {
+            drawContent(canvas)
+        } finally {
+            inDraw = false
+        }
+    }
+
+    private fun drawContent(canvas: Canvas) {
         // Background only where dirty; it never fades/slides.
         canvas.drawRect(clipBounds.left.toFloat(), clipBounds.top.toFloat(),
             clipBounds.right.toFloat(), clipBounds.bottom.toFloat(), bgPaint)
@@ -732,7 +880,8 @@ class KeyboardView(context: Context) : View(context) {
         val modeP = animProgress(modeAnimStart, 180)
         modeAlpha = if (modeP < 1f) (90 + 165 * modeP).toInt() else 255
         if (modeAlpha < 255) {
-            for (i in fadePaints.indices) {
+            // Index loops in draw paths: no iterator allocation.
+            for (i in 0 until fadePaints.size) {
                 fadeBaseAlphas[i] = fadePaints[i].alpha
                 fadePaints[i].alpha = fadeBaseAlphas[i] * modeAlpha / 255
             }
@@ -754,7 +903,8 @@ class KeyboardView(context: Context) : View(context) {
             else if (settings.suggestionBarOn) drawSuggestionBar(canvas)
         }
         if (placed.isEmpty()) layoutKeys()
-        for (p in placed) {
+        for (pi in 0 until placed.size) {
+            val p = placed[pi]
             val r = p.rect
             if (r.bottom + dy < clipBounds.top || r.top + dy > clipBounds.bottom ||
                 r.right < clipBounds.left || r.left > clipBounds.right) continue
@@ -766,7 +916,8 @@ class KeyboardView(context: Context) : View(context) {
             val cx = altPopup.first().rect.centerX()
             val cy = altPopup.first().rect.bottom
             canvas.scale(0.85f + 0.15f * popP, 0.85f + 0.15f * popP, cx, cy)
-            for ((idx, p) in altPopup.withIndex()) {
+            for (idx in 0 until altPopup.size) {
+                val p = altPopup[idx]
                 canvas.drawRoundRect(p.rect, corner, corner,
                     if (idx == altSelected) popupSelPaint else popupPaint)
                 textPaint.color = theme.text
@@ -795,7 +946,7 @@ class KeyboardView(context: Context) : View(context) {
         if (tonePopup.isNotEmpty()) drawTonePopup(canvas)
         canvas.restoreToCount(saved)
         if (modeAlpha < 255) {
-            for (i in fadePaints.indices) fadePaints[i].alpha = fadeBaseAlphas[i]
+            for (i in 0 until fadePaints.size) fadePaints[i].alpha = fadeBaseAlphas[i]
             modeAlpha = 255
         }
     }
@@ -807,7 +958,8 @@ class KeyboardView(context: Context) : View(context) {
             last.right + 4f * density, last.bottom + 4f * density)
         canvas.drawRoundRect(pillRect, corner, corner, popupPaint)
         val ty0 = -(emojiPaint.descent() + emojiPaint.ascent()) / 2
-        for ((idx, p) in tonePopup.withIndex()) {
+        for (idx in 0 until tonePopup.size) {
+            val p = tonePopup[idx]
             if (idx == toneSelected) canvas.drawRoundRect(p.rect, corner, corner, popupSelPaint)
             canvas.drawText(p.key.label, p.rect.centerX(), p.rect.centerY() + ty0, emojiPaint)
         }
@@ -1037,7 +1189,8 @@ class KeyboardView(context: Context) : View(context) {
     private fun drawToolbar(canvas: Canvas) {
         val items = toolbarItems()
         val slotW = width / items.size.toFloat()
-        for ((i, item) in items.withIndex()) {
+        for (i in 0 until items.size) {
+            val item = items[i]
             val cx = slotW * i + slotW / 2
             if (i == toolbarPressed) {
                 scratchRect.set(slotW * i + 4f * density, 4f * density,
@@ -1104,6 +1257,7 @@ class KeyboardView(context: Context) : View(context) {
     private fun drawClipboardList(canvas: Canvas) {
         val top = clipListTop(); val bottom = clipListBottom()
         if (clipboardItems.isEmpty()) {
+            if (clipDisplay.isNotEmpty()) clipDisplay = emptyList()
             barTextPaint.textSize = 15f * density
             barTextPaint.color = theme.muted
             canvas.drawText(
@@ -1112,10 +1266,15 @@ class KeyboardView(context: Context) : View(context) {
                 width / 2f, (top + bottom) / 2, barTextPaint)
             return
         }
+        if (clipDisplayDirty) {
+            // Once per item-list change, not per scroll frame.
+            clipDisplay = clipboardItems.map { it.replace('\n', ' ') }
+            clipDisplayDirty = false
+        }
         val rh = clipRowH()
         canvas.save()
         canvas.clipRect(0f, top, width.toFloat(), bottom)
-        for ((i, item) in clipboardItems.withIndex()) {
+        for (i in 0 until clipDisplay.size) {
             val y = top + 4f * density + i * rh - clipScrollY
             if (y + rh < top || y > bottom) continue
             val rect = scratchRect
@@ -1127,11 +1286,16 @@ class KeyboardView(context: Context) : View(context) {
             barTextPaint.color = theme.text
             barTextPaint.textAlign = Paint.Align.LEFT
             val maxW = rect.width() - 28f * density
-            val flat = item.replace('\n', ' ')
+            val flat = clipDisplay[i]
             val count = barTextPaint.breakText(flat, true, maxW, null)
-            val shown = if (count < flat.length) flat.substring(0, count) + "…" else flat
             val ty = rect.centerY() - (barTextPaint.descent() + barTextPaint.ascent()) / 2
-            canvas.drawText(shown, rect.left + 14f * density, ty, barTextPaint)
+            val tx = rect.left + 14f * density
+            // No substring/concat per frame: draw the fitting prefix
+            // in place and append the ellipsis as a second draw.
+            canvas.drawText(flat, 0, count, tx, ty, barTextPaint)
+            if (count < flat.length)
+                canvas.drawText("…", tx + barTextPaint.measureText(flat, 0, count),
+                    ty, barTextPaint)
             barTextPaint.textAlign = Paint.Align.CENTER
         }
         canvas.restore()
@@ -1247,6 +1411,7 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun pickEmoji(emoji: String) {
+        markSpaceInconsistent() // edits text under a held space swipe
         listener?.onText(emoji)
         recentEmojis.remove(emoji)
         recentEmojis.add(0, emoji)
@@ -1257,6 +1422,23 @@ class KeyboardView(context: Context) : View(context) {
     // ---- touch ----
     private fun invalidateRect(r: RectF) {
         invalidate(r.left.toInt() - 2, r.top.toInt() - 2, r.right.toInt() + 2, r.bottom.toInt() + 2)
+    }
+
+    /** Invalidate only a popup's bounding box (selection moves). */
+    private fun invalidatePopup(popup: List<Placed>) {
+        if (popup.isEmpty()) return
+        var l = popup[0].rect.left; var t = popup[0].rect.top
+        var r = popup[0].rect.right; var b = popup[0].rect.bottom
+        for (i in 1 until popup.size) {
+            val rect = popup[i].rect
+            if (rect.left < l) l = rect.left
+            if (rect.top < t) t = rect.top
+            if (rect.right > r) r = rect.right
+            if (rect.bottom > b) b = rect.bottom
+        }
+        // Tone pill pads 4dp around its cells; cover that too.
+        val pad = (6f * density).toInt()
+        invalidate(l.toInt() - pad, t.toInt() - pad, r.toInt() + pad, b.toInt() + pad)
     }
 
     private fun findKey(x: Float, y: Float): Placed? {
@@ -1272,8 +1454,14 @@ class KeyboardView(context: Context) : View(context) {
         return best
     }
 
-    private fun fireKey(key: Key) {
+    private fun fireKey(key: Key, pointerId: Int) {
         val l = listener ?: return
+        // A text-editing key from another finger invalidates a held
+        // space gesture's accounting (restore/rollback gated off).
+        // Pure layout keys (SHIFT/SYM/ABC/EMOJI/LANG/PADLANG) do not
+        // edit; the layout change itself cancels+rolls back instead.
+        if (pointerId != spacePointerId && key.action !in NON_EDITING_ACTIONS)
+            markSpaceInconsistent()
         when (key.action) {
             "SHIFT" -> {
                 val now = System.currentTimeMillis()
@@ -1339,14 +1527,18 @@ class KeyboardView(context: Context) : View(context) {
         previewText = if (shown.length <= 32) shown else shown.takeLast(32)
         previewPointerId = pointerId
         previewAnimStart = nowMs(); kickAnimation()
-        movePreview(p, x)
+        movePreview(p, x, force = true) // glyph may change in same rect
     }
 
-    private fun movePreview(p: Placed, x: Float) {
+    private fun movePreview(p: Placed, x: Float, force: Boolean = false) {
         val w = maxOf(p.rect.width() * 1.25f, 54f * density)
         val h = rowH * 1.18f
         val cx = x.coerceIn(w / 2 + gapH, width - w / 2 - gapH)
         val bottom = (p.rect.top - gapV).coerceAtLeast(barH + h)
+        // MOVE streams repeat the same x; don't invalidate for a
+        // bubble that did not actually move.
+        if (!force && previewRect.left == cx - w / 2 && previewRect.top == bottom - h &&
+            previewRect.right == cx + w / 2 && previewRect.bottom == bottom) return
         oldPreviewRect.set(previewRect)
         previewRect.set(cx - w / 2, bottom - h, cx + w / 2, bottom)
         invalidateRect(oldPreviewRect); invalidateRect(previewRect)
@@ -1359,10 +1551,17 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun handleDown(pointerId: Int, x: Float, y: Float) {
-        // A new touch supersedes any pending long-press and any visible popup.
+        // A new touch supersedes any pending long-press and any visible
+        // popup — but ONLY the popup. Dismissing all touch state here
+        // (the old dismissPopups call) killed other fingers' DEL
+        // repeat, held space swipe and pressed keys mid-gesture.
         longPressRunnable?.let { handler.removeCallbacks(it) }
         longPressRunnable = null
-        if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) dismissPopups()
+        if (altPopup.isNotEmpty() || tonePopup.isNotEmpty()) {
+            altPopup = emptyList(); altSelected = -1; altPointerId = -1
+            tonePopup = emptyList(); toneSelected = -1
+            invalidate() // popup covered keys; repaint what was under it
+        }
         if (y < barH) {
             when {
                 mode == KbMode.EMOJI -> {
@@ -1372,14 +1571,26 @@ class KeyboardView(context: Context) : View(context) {
                         emojiCategory = idx
                         emojiScrollY = 0f
                         stopFling() // a running fling must not scroll the new category
+                        // A pending/visible skin-tone picker belongs to
+                        // the old category; it must not pop up or be
+                        // picked over the new one.
+                        toneLongPress?.let { handler.removeCallbacks(it) }
+                        toneLongPress = null
+                        tonePopup = emptyList(); toneSelected = -1
+                        emojiPressedIndex = -1
                         invalidate()
                     }
                 }
                 mode == KbMode.CLIPBOARD -> {
                     when {
                         x > width - 48f * density -> setMode(KbMode.ALPHA) // X
-                        clipboardItems.isNotEmpty() && x > width - 170f * density ->
+                        clipboardItems.isNotEmpty() && x > width - 170f * density -> {
+                            // No pending long-press delete may fire
+                            // for an item the clear is removing.
+                            clipLongPress?.let { handler.removeCallbacks(it) }
+                            clipLongPress = null
                             listener?.onClipboardClear()
+                        }
                     }
                 }
                 toolbarVisible() -> {
@@ -1387,13 +1598,20 @@ class KeyboardView(context: Context) : View(context) {
                     val idx = (x / (width / items.size.toFloat())).toInt()
                         .coerceIn(0, items.size - 1)
                     toolbarPressed = idx
+                    toolbarPointerId = pointerId
                     invalidate(0, 0, width, barH.toInt())
+                    // Voice result edits text asynchronously, under a
+                    // possibly held space swipe: gate its rollback.
+                    if (items[idx].id == "MIC") markSpaceInconsistent()
                     onToolbarTap(items[idx].id)
                 }
                 suggestions.isNotEmpty() && composingPreview.isEmpty() -> {
                     val slot = (x / (width / 3f)).toInt().coerceIn(0, 2)
                     val idx = SLOT_INDEX[slot]
-                    if (idx in suggestions.indices) listener?.onSuggestion(suggestions[idx])
+                    if (idx in suggestions.indices) {
+                        markSpaceInconsistent()
+                        listener?.onSuggestion(suggestions[idx])
+                    }
                 }
             }
             return
@@ -1417,7 +1635,7 @@ class KeyboardView(context: Context) : View(context) {
                 }
                 handler.postDelayed(clipLongPress!!, 450)
             }
-            invalidate()
+            invalidate(0, barH.toInt(), width, clipListBottom().toInt())
             return
         }
         if (mode == KbMode.EMOJI && y < emojiGridBottom()) {
@@ -1478,17 +1696,18 @@ class KeyboardView(context: Context) : View(context) {
         // a deletion of a space that was never inserted.
         var deferSpace = false
         if (p.key.action == "SPACE" && spacePointerId < 0) {
+            resetSpaceGesture()
             spacePointerId = pointerId
             spaceStartX = x
-            spaceStepsSent = 0
-            spaceSwiped = false
             spaceDeferred = mode == KbMode.NUMPAD
             deferSpace = spaceDeferred
         }
         // fire immediately on touch-down: zero perceived typing lag
-        // (a space swipe later takes the space back — see handleMove;
-        // deferred pad space fires on touch-up instead, see handleUp)
-        if (!deferSpace) fireKey(p.key)
+        // (a space swipe later takes the space back — see MOVE;
+        // deferred pad space fires on touch-up instead, see handleUp.
+        // A second thumb on space fires a plain space and, via
+        // fireKey, marks the tracked gesture inconsistent.)
+        if (!deferSpace) fireKey(p.key, pointerId)
         if (p.key.action == "DEL") {
             // C1: never overwrite a live repeat runnable — a second
             // finger on DEL first cancels the previous repeat, so no
@@ -1503,6 +1722,7 @@ class KeyboardView(context: Context) : View(context) {
                     if (repeatRunnable !== this || repeatPointerId != pointerId ||
                         pointerKeys[pointerId]?.key?.action != "DEL") return
                     val held = System.currentTimeMillis() - startTime
+                    markSpaceInconsistent() // deleting under a held swipe
                     if (held > 1500) {
                         listener?.onBackspaceWord() // long hold: delete whole words
                         handler.postDelayed(this, 180)
@@ -1549,27 +1769,36 @@ class KeyboardView(context: Context) : View(context) {
         // layout changed under the finger and pointerKeys was cleared.
         stopRepeatFor(pointerId)
         hidePreview(pointerId)
-        if (toolbarPressed >= 0) {
-            toolbarPressed = -1
+        if (pointerId == toolbarPointerId && toolbarPressed >= 0) {
+            toolbarPressed = -1; toolbarPointerId = -1
             invalidate(0, 0, width, barH.toInt())
         }
         if (pointerId == spacePointerId) {
-            spacePointerId = -1
-            if (spaceDeferred) {
+            // Snapshot, then clear before listener calls (re-entry).
+            val deferred = spaceDeferred
+            val swiped = spaceSwiped
+            val atCentre = spaceTargetSteps == 0 && spaceNetSteps == 0
+            val restoreOwed = spaceRemoved && spaceConsistent
+            val spacePlaced = pointerKeys[pointerId]
+            resetSpaceGesture()
+            if (deferred) {
                 // Pad space was never inserted on touch-down (M12):
                 // a tap (or a swipe that returned to centre) inserts
                 // it now; a real swipe inserts nothing and deletes
                 // nothing, so a rejected space can't eat a digit.
-                if (!cancelled && (!spaceSwiped || spaceStepsSent == 0))
-                    listener?.onSpace()
-                spaceDeferred = false
-                if (spaceSwiped) { spaceSwiped = false; invalidate() }
-            } else if (spaceSwiped) {
-                // swiped back to centre: restore the taken-back space
-                if (!cancelled && spaceStepsSent == 0) listener?.onText(" ")
-                spaceSwiped = false; invalidate()
+                if (!cancelled && (!swiped || atCentre)) listener?.onSpace()
+            } else if (swiped && atCentre && restoreOwed && !cancelled) {
+                // Swiped back to centre: restore the taken-back
+                // space — only if it was really removed (not kept
+                // by a password field / rejected by a numeric one,
+                // when the listener reports that) and nothing else
+                // edited the text under the gesture.
+                listener?.onText(" ")
             }
-            spaceStepsSent = 0
+            if (swiped) { // erase the ‹ › swipe hint, space key only
+                if (spacePlaced != null) invalidateRect(spacePlaced.rect)
+                else invalidate()
+            }
         }
         if (mode == KbMode.CLIPBOARD && clipTouchActive && pointerId == clipPointerId) {
             clipLongPress?.let { handler.removeCallbacks(it) }
@@ -1577,17 +1806,21 @@ class KeyboardView(context: Context) : View(context) {
             if (!cancelled && !clipLongPressed && clipMoved < 10f * density &&
                 clipPressedIndex in clipboardItems.indices) {
                 val item = clipboardItems[clipPressedIndex]
+                // setMode cancels+rolls back a held space swipe
+                // first; the paste then lands in restored state.
                 setMode(KbMode.ALPHA)
                 listener?.onClipboardPaste(item)
             }
             clipPressedIndex = -1
             clipTouchActive = false; clipPointerId = -1
-            invalidate()
+            invalidate(0, barH.toInt(), width, clipListBottom().toInt())
             return
         }
         if (pointerId == altPointerId) {
             longPressRunnable?.let { handler.removeCallbacks(it) }
+            longPressRunnable = null
             if (!cancelled && altPopup.isNotEmpty() && altSelected >= 0) {
+                markSpaceInconsistent()
                 listener?.onAlternate(altPopup[altSelected].key.action)
             }
             if (altPopup.isNotEmpty()) { altPopup = emptyList(); altSelected = -1; invalidate() }
@@ -1595,11 +1828,18 @@ class KeyboardView(context: Context) : View(context) {
         }
         val p = pointerKeys.remove(pointerId)
         if (p != null) {
-            pressedKeys.remove(p)
-            pressStart.remove(p)
+            // Two fingers can hold the same key: the highlight and
+            // press animation belong to the key until the LAST one
+            // lifts, not the first.
+            var stillHeld = false
+            for (other in pointerKeys.values) if (other === p) { stillHeld = true; break }
+            if (!stillHeld) {
+                pressedKeys.remove(p)
+                pressStart.remove(p)
+            }
             // Only animate release for a key still in the current
             // layout; a stale Placed would leak in releaseStart (M2).
-            if (placed.contains(p) && settings.animationsOn) { releaseStart[p] = nowMs(); kickAnimation() }
+            if (!stillHeld && placed.contains(p) && settings.animationsOn) { releaseStart[p] = nowMs(); kickAnimation() }
             invalidateRect(p.rect)
         }
         if (mode == KbMode.EMOJI && emojiTouchActive && pointerId == emojiPointerId) {
@@ -1626,7 +1866,9 @@ class KeyboardView(context: Context) : View(context) {
         val x = event.getX(i); val y = event.getY(i)
         if (tonePopup.isNotEmpty()) {
             val idx = tonePopup.indexOfFirst { it.rect.contains(x, y) }
-            if (idx >= 0 && idx != toneSelected) { toneSelected = idx; invalidate() }
+            if (idx >= 0 && idx != toneSelected) {
+                toneSelected = idx; invalidatePopup(tonePopup)
+            }
             return
         }
         // Anchored scrolling: offset follows total finger travel from touch
@@ -1670,7 +1912,7 @@ class KeyboardView(context: Context) : View(context) {
                             clipPressedIndex = -1
                             clipScrollY = (clipScrollStart + (clipTouchStartY - y))
                                 .coerceIn(0f, maxClipScroll())
-                            invalidate()
+                            invalidate(0, barH.toInt(), width, clipListBottom().toInt())
                         }
                     }
                 }
@@ -1685,17 +1927,67 @@ class KeyboardView(context: Context) : View(context) {
                                 val n = ((kotlin.math.abs(dx) - threshold) / stepPx).toInt() + 1
                                 if (dx > 0) n else -n
                             }
-                        if (steps != spaceStepsSent) {
-                            val delta = steps - spaceStepsSent
+                        if (steps != spaceTargetSteps) {
                             val first = !spaceSwiped
                             spaceSwiped = true
-                            spaceStepsSent = steps
+                            spaceTargetSteps = steps
+                            // Send only what the cursor still owes:
+                            // if earlier steps clamped at a boundary
+                            // (net != target), this re-converges on
+                            // the finger instead of overshooting on
+                            // the way back to centre. Capped at the
+                            // service's per-call step limit so issued
+                            // and applied can never silently diverge;
+                            // any remainder is sent on the next MOVE.
+                            val delta = (steps - spaceNetSteps).coerceIn(-50, 50)
                             // First step takes back the touch-down
                             // space — but only if one was committed.
                             // Deferred pad space was not (M12), so
                             // the cursor move deletes nothing.
-                            listener?.onCursorMove(delta, first && !spaceDeferred)
-                            invalidate()
+                            val removeSpace = first && !spaceDeferred
+                            if (delta != 0 || removeSpace) {
+                                val l = listener
+                                if (l == null) {
+                                    spaceNetSteps += delta
+                                    if (removeSpace) spaceRemoved = true
+                                } else {
+                                    // Reset the reused holder to the
+                                    // assumed values first: a listener
+                                    // that only sets known=true (or
+                                    // nothing) can never leak a stale
+                                    // outcome from the previous move.
+                                    spaceOutcome.known = false
+                                    spaceOutcome.actualDelta = delta
+                                    spaceOutcome.spaceRemoved = removeSpace
+                                    l.onCursorMoveTracked(delta, removeSpace, spaceOutcome)
+                                    if (spaceOutcome.known) {
+                                        spaceNetSteps += spaceOutcome.actualDelta
+                                        if (removeSpace)
+                                            spaceRemoved = spaceOutcome.spaceRemoved
+                                    } else {
+                                        // Assumed-accepted fallback for
+                                        // the cursor delta: reverse
+                                        // exactly what was issued,
+                                        // consistency-gated. The
+                                        // spaceRemoved report is still
+                                        // honoured on its own: the
+                                        // service knows whether it
+                                        // really deleted the space
+                                        // (it does not in password /
+                                        // numeric fields) even when it
+                                        // cannot measure the DPAD
+                                        // delta synchronously.
+                                        spaceNetSteps += delta
+                                        if (removeSpace)
+                                            spaceRemoved =
+                                                spaceOutcome.spaceRemoved
+                                    }
+                                }
+                            }
+                            // Only the space key redraws (‹ › hint),
+                            // not the whole keyboard per step.
+                            val sp = pointerKeys[spacePointerId]
+                            if (sp != null) invalidateRect(sp.rect) else invalidate()
                         }
                     }
                 }
@@ -1711,7 +2003,9 @@ class KeyboardView(context: Context) : View(context) {
                     if (i >= 0) {
                         val x = event.getX(i)
                         val idx = altPopup.indexOfFirst { x >= it.rect.left - gapH && x <= it.rect.right + gapH }
-                        if (idx >= 0 && idx != altSelected) { altSelected = idx; invalidate() }
+                        if (idx >= 0 && idx != altSelected) {
+                            altSelected = idx; invalidatePopup(altPopup)
+                        }
                     }
                 }
             }
@@ -1721,8 +2015,12 @@ class KeyboardView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_CANCEL -> {
                 // Everything transient stops, preview included: DEL
-                // repeat, long-press timers, popups, pressed state,
-                // space swipe and emoji fling (C1/M3).
+                // repeat, long-press timers, popups, pressed state
+                // and emoji fling (C1/M3). A swiped space gesture is
+                // rolled back inside cancelTouchState (net cursor
+                // delta reversed, taken-back space restored) when
+                // consistent, however many moves it made; a deferred
+                // pad space was never inserted and stays uninserted.
                 cancelTouchState()
                 stopFling()
                 invalidate()
