@@ -11,5 +11,7 @@ crate-type = ["cdylib", "rlib"]
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+# unwind (not abort) so the JNI boundary can catch_unwind and fall
+# back instead of killing the IME process; measured cost ~3 KB.
+panic = "unwind"
 strip = true

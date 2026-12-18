@@ -1,12 +1,12 @@
 //! HalkaBoard Rust core: Avro-style Bangla phonetic transliteration
-//! and lightweight English word suggestions. No allocations beyond the
-//! returned string; designed for 2 GB RAM devices.
+//! and lightweight English word suggestions. Hot paths avoid heap
+//! allocation beyond the returned string (stack buffers, bounded
+//! top-N selection, borrowed dictionary words); designed for 2 GB
+//! RAM devices. Kotlin calls in through the JNI entry points below.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
-
-// ---------- JNI-free C ABI (called from Kotlin via JNI wrapper in jni.rs style) ----------
-// We expose plain C functions; the JNI entry points below adapt them.
 
 fn common_word(w: &str) -> Option<&'static str> {
     Some(match w {
@@ -64,11 +64,15 @@ fn is_consonant(c: char) -> bool {
 fn is_punctuation(c: char) -> bool {
     !(is_vowel(c) || is_consonant(c))
 }
-fn is_exact(needle: &[char], hay: &[char], start: isize, end: isize, negative: bool) -> bool {
+fn is_exact(needle: &str, hay: &[char], start: isize, end: isize, negative: bool) -> bool {
     // Faithful to jsAvroPhonetic, including its strict `end < length` check.
+    // Compares in place: no Vec<char> for the needle.
     let ok = start >= 0
         && (end as usize) < hay.len()
-        && hay[start as usize..end as usize] == *needle;
+        && hay[start as usize..end as usize]
+            .iter()
+            .copied()
+            .eq(needle.chars());
     ok ^ negative
 }
 
@@ -77,26 +81,44 @@ fn is_exact(needle: &[char], hay: &[char], start: isize, end: isize, negative: b
 /// order, first match wins, contextual rules (prefix/suffix vowel,
 /// consonant, punctuation, exact) decide the replacement.
 pub fn avro_parse(input: &str) -> String {
-    // fixString: keep case only for case-sensitive letters.
-    let fixed: Vec<char> = input
-        .chars()
-        .map(|c| {
-            if CASE_SENSITIVE.contains(c.to_ascii_lowercase()) {
-                c
-            } else {
-                c.to_ascii_lowercase()
+    // fixString: keep case only for case-sensitive letters. Composing
+    // words are short, so the fixed chars live in a stack buffer; only
+    // inputs over 32 chars spill to the heap.
+    let mut stack = ['\0'; 32];
+    let mut heap: Vec<char> = Vec::new();
+    let mut n = 0usize;
+    for c in input.chars() {
+        let c = if CASE_SENSITIVE.contains(c.to_ascii_lowercase()) {
+            c
+        } else {
+            c.to_ascii_lowercase()
+        };
+        if n < stack.len() {
+            stack[n] = c;
+        } else {
+            if heap.is_empty() {
+                heap.extend_from_slice(&stack);
             }
-        })
-        .collect();
+            heap.push(c);
+        }
+        n += 1;
+    }
+    let fixed: &[char] = if heap.is_empty() { &stack[..n] } else { &heap };
     let mut out = String::with_capacity(input.len() * 2);
     let mut cur: isize = 0;
     while (cur as usize) < fixed.len() {
         let start = cur;
         let mut matched = false;
         for pattern in PATTERNS {
-            let find: Vec<char> = pattern.find.chars().collect();
-            let end = cur + find.len() as isize;
-            if end as usize <= fixed.len() && fixed[start as usize..end as usize] == find[..] {
+            // Compare in place; collecting pattern.find into a Vec<char>
+            // per attempt was hundreds of allocations per keypress.
+            let end = cur + pattern.find.chars().count() as isize;
+            if end as usize <= fixed.len()
+                && fixed[start as usize..end as usize]
+                    .iter()
+                    .copied()
+                    .eq(pattern.find.chars())
+            {
                 let prev = start - 1;
                 for rule in pattern.rules {
                     let mut replace = true;
@@ -127,14 +149,14 @@ pub fn avro_parse(input: &str) -> String {
                                     && is_consonant(fixed[chk as usize])
                             }
                             Scope::Exact => {
-                                let needle: Vec<char> = m.value.chars().collect();
+                                let needle_len = m.value.chars().count() as isize;
                                 let (s, e) = if m.mtype == MatchType::Suffix {
-                                    (end, end + needle.len() as isize)
+                                    (end, end + needle_len)
                                 } else {
-                                    (start - needle.len() as isize, start)
+                                    (start - needle_len, start)
                                 };
                                 // is_exact already applies the negative flag
-                                if !is_exact(&needle, &fixed, s, e, m.negative) {
+                                if !is_exact(m.value, fixed, s, e, m.negative) {
                                     replace = false;
                                 }
                                 // handled above; skip generic check
@@ -191,38 +213,73 @@ pub fn transliterate_word(input: &str) -> String {
 }
 
 /// Transliterate a full string, word by word, preserving separators.
+/// Words are sliced out of `input` in place, not rebuilt char by char.
 pub fn transliterate(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
-    let mut word = String::new();
-    for ch in input.chars() {
+    let mut word_start: Option<usize> = None;
+    for (i, ch) in input.char_indices() {
         if ch.is_ascii_alphanumeric() || matches!(ch, ',' | '`' | ':' | '^' | '$' | '.') {
-            word.push(ch);
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
         } else {
-            if !word.is_empty() {
-                out.push_str(&transliterate_word(&word));
-                word.clear();
+            if let Some(s) = word_start.take() {
+                out.push_str(&transliterate_word(&input[s..i]));
             }
             out.push(ch);
         }
     }
-    if !word.is_empty() {
-        out.push_str(&transliterate_word(&word));
+    if let Some(s) = word_start {
+        out.push_str(&transliterate_word(&input[s..]));
     }
     out
 }
 
 const WORDS: &str = include_str!("words.txt");
 
+/// Top-3 English suggestions for a prefix (case-insensitive), as
+/// borrowed words: no per-word String allocation on the JNI path.
+fn suggest_refs(prefix: &str) -> ([&'static str; 3], usize) {
+    // Borrow when to_lowercase would be the identity (the usual case:
+    // the IME passes the composing word as typed, mostly lowercase).
+    let p: Cow<'_, str> = if prefix.chars().all(|c| {
+        let mut lower = c.to_lowercase();
+        lower.next() == Some(c) && lower.next().is_none()
+    }) {
+        Cow::Borrowed(prefix)
+    } else {
+        Cow::Owned(prefix.to_lowercase())
+    };
+    let mut out = [""; 3];
+    let mut n = 0;
+    if !p.is_empty() {
+        for w in WORDS.lines() {
+            if w.len() >= p.len() && w.starts_with(&*p) {
+                out[n] = w;
+                n += 1;
+                if n == 3 { break; }
+            }
+        }
+    }
+    (out, n)
+}
+
 /// Top-3 English suggestions for a prefix (case-insensitive).
 pub fn suggest(prefix: &str) -> Vec<String> {
-    let p = prefix.to_lowercase();
-    if p.is_empty() { return Vec::new(); }
-    let mut out = Vec::with_capacity(3);
-    for w in WORDS.lines() {
-        if w.len() >= p.len() && w.starts_with(&p) {
-            out.push(w.to_string());
-            if out.len() == 3 { break; }
+    let (words, n) = suggest_refs(prefix);
+    words[..n].iter().map(|w| w.to_string()).collect()
+}
+
+/// Join borrowed words with '\n' into one string (the JNI wire format)
+/// without allocating a String per word first.
+fn join_lines(words: &[&str]) -> String {
+    let cap: usize = words.iter().map(|w| w.len() + 1).sum();
+    let mut out = String::with_capacity(cap);
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
         }
+        out.push_str(w);
     }
     out
 }
@@ -232,9 +289,9 @@ pub fn suggest(prefix: &str) -> Vec<String> {
 /// The Avro engine emits precomposed য়/ড়/ঢ়; the dictionary (like the
 /// common-word overrides) stores them decomposed. Normalize before
 /// matching so prefixes compare equal.
-fn normalize_bn(s: &str) -> String {
+fn normalize_bn(s: &str) -> Cow<'_, str> {
     if !s.contains(['\u{9df}', '\u{9dc}', '\u{9dd}']) {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len() + 3);
     for c in s.chars() {
@@ -245,7 +302,86 @@ fn normalize_bn(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
+    Cow::Owned(out)
+}
+
+/// Up to 4 borrowed suggestion words on the stack (no Vec).
+struct Top4 {
+    items: [&'static str; 4],
+    len: usize,
+}
+
+impl Top4 {
+    fn new() -> Self {
+        Top4 { items: [""; 4], len: 0 }
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn contains(&self, w: &str) -> bool {
+        self.items[..self.len].contains(&w)
+    }
+    fn push(&mut self, w: &'static str) {
+        debug_assert!(self.len < 4);
+        if self.len < 4 {
+            self.items[self.len] = w;
+            self.len += 1;
+        }
+    }
+    fn as_slice(&self) -> &[&'static str] {
+        &self.items[..self.len]
+    }
+}
+
+/// Bounded best-by-rank selection: keeps only the `cap` lowest-rank
+/// candidates seen so far, in rank order, instead of collecting a
+/// whole dictionary range and sorting it to show at most 4 words.
+/// Insertion is stable (a candidate goes after equal ranks), matching
+/// the old collect + stable sort + take exactly, ties included.
+struct Best {
+    items: [(u16, &'static str); 4],
+    len: usize,
+    cap: usize,
+}
+
+impl Best {
+    fn new(cap: usize) -> Self {
+        Best { items: [(0, ""); 4], len: 0, cap: cap.min(4) }
+    }
+    fn consider(&mut self, rank: u16, word: &'static str) {
+        if self.cap == 0 {
+            return;
+        }
+        // Insertion point: after every rank <= this one (stable).
+        let mut pos = self.len;
+        while pos > 0 && self.items[pos - 1].0 > rank {
+            pos -= 1;
+        }
+        if self.len == self.cap {
+            if pos == self.len {
+                return; // does not make the cut
+            }
+            // Shift right, dropping the current worst.
+            let mut i = self.cap - 1;
+            while i > pos {
+                self.items[i] = self.items[i - 1];
+                i -= 1;
+            }
+        } else {
+            let mut i = self.len;
+            while i > pos {
+                self.items[i] = self.items[i - 1];
+                i -= 1;
+            }
+            self.len += 1;
+        }
+        self.items[pos] = (rank, word);
+    }
+    fn drain_into(self, out: &mut Top4) {
+        for i in 0..self.len {
+            out.push(self.items[i].1);
+        }
+    }
 }
 
 const KAR: &[char] = &['া', 'ি', 'ী', 'ু', 'ূ', 'ৃ', 'ে', 'ৈ', 'ো', 'ৌ'];
@@ -258,14 +394,16 @@ const KAR: &[char] = &['া', 'ি', 'ী', 'ু', 'ূ', 'ৃ', 'ে', 'ৈ', '
 /// must continue with a consonant: a different vowel sign on the same
 /// consonant would contradict the vowel the user typed (আমি -> আমরা is
 /// offered, আমার is not).
-fn collect_prefix(prefix: &str, bn: &str, trimmed: bool, out: &mut Vec<&'static str>) {
+fn collect_prefix(prefix: &str, bn: &str, trimmed: bool, out: &mut Top4) {
     let start = BANGLA_WORDS.partition_point(|w| *w < prefix);
     let end = start + BANGLA_WORDS[start..].partition_point(|w| w.starts_with(prefix));
     let prefix_chars = prefix.chars().count();
-    let mut cands: Vec<(u16, &'static str)> = Vec::new();
+    // Only the slots still free in `out` can be filled; keep just the
+    // best few by rank while scanning the range, never all of it.
+    let mut best = Best::new(4 - out.len);
     for i in start..end {
         let w = BANGLA_WORDS[i];
-        if w == bn || out.contains(&w) {
+        if w == bn || out.contains(w) {
             continue;
         }
         if trimmed {
@@ -279,15 +417,9 @@ fn collect_prefix(prefix: &str, bn: &str, trimmed: bool, out: &mut Vec<&'static 
                 _ => {}
             }
         }
-        cands.push((BANGLA_RANK[i], w));
+        best.consider(BANGLA_RANK[i], w);
     }
-    cands.sort_by_key(|c| c.0);
-    for (_, w) in cands {
-        if out.len() == 4 {
-            break;
-        }
-        out.push(w);
-    }
+    best.drain_into(out);
 }
 
 /// Consonant skeleton of a Bangla word: vowel signs and independent
@@ -319,12 +451,12 @@ fn skeleton_char(c: char) -> Option<char> {
     })
 }
 
-fn collect_skeleton(bn: &str, out: &mut Vec<&'static str>) {
+fn collect_skeleton(bn: &str, out: &mut Top4) {
     let skel: Vec<char> = bn.chars().filter_map(skeleton_char).collect();
     if skel.len() < 2 {
         return;
     }
-    let mut cands: Vec<(u16, &'static str)> = Vec::new();
+    let mut best = Best::new(4 - out.len);
     for (i, w) in BANGLA_WORDS.iter().enumerate() {
         if *w == bn {
             continue;
@@ -345,13 +477,10 @@ fn collect_skeleton(bn: &str, out: &mut Vec<&'static str>) {
             }
         }
         if ok && n >= skel.len() {
-            cands.push((BANGLA_RANK[i], w));
+            best.consider(BANGLA_RANK[i], w);
         }
     }
-    cands.sort_by_key(|c| c.0);
-    for (_, w) in cands.into_iter().take(4) {
-        out.push(w);
-    }
+    best.drain_into(out);
 }
 
 /// Top Bangla side suggestions (up to 4) for roman input being composed
@@ -361,20 +490,21 @@ fn collect_skeleton(bn: &str, out: &mut Vec<&'static str>) {
 /// (trailing-vowel mismatch, e.g. আমি -> আমরা); then, only if nothing
 /// matched, consonant-skeleton match for phonetic misspellings
 /// (kemn -> কেমন, shundor -> সুন্দর). Ranked by dictionary frequency.
-pub fn suggest_bangla(roman: &str) -> Vec<String> {
+fn suggest_bangla_refs(roman: &str) -> Top4 {
+    let mut out = Top4::new();
     if roman.is_empty()
         || roman.len() > 24
         || !roman.chars().all(|c| c.is_ascii_alphabetic())
     {
-        return Vec::new();
+        return out;
     }
-    let bn = normalize_bn(&transliterate_word(roman));
+    let raw = transliterate_word(roman);
+    let bn = normalize_bn(&raw);
     if bn.is_empty() || !bn.chars().all(|c| ('\u{980}'..='\u{9ff}').contains(&c)) {
-        return Vec::new();
+        return out;
     }
-    let mut out: Vec<&'static str> = Vec::with_capacity(4);
     collect_prefix(&bn, &bn, false, &mut out);
-    if out.len() < 4 {
+    if out.len < 4 {
         if let Some(last) = bn.chars().last() {
             if KAR.contains(&last) || matches!(last, 'ং' | 'ঃ' | 'ঁ') {
                 let trimmed = &bn[..bn.len() - last.len_utf8()];
@@ -387,46 +517,15 @@ pub fn suggest_bangla(roman: &str) -> Vec<String> {
     if out.is_empty() && roman.len() >= 3 {
         collect_skeleton(&bn, &mut out);
     }
-    out.into_iter().map(|w| w.to_string()).collect()
+    out
 }
 
-// ---------- C ABI ----------
-/// Returns a heap C string; caller must free with hb_free. Null on bad input.
-#[no_mangle]
-pub extern "C" fn hb_transliterate(input: *const c_char) -> *mut c_char {
-    if input.is_null() { return std::ptr::null_mut(); }
-    let s = unsafe { CStr::from_ptr(input) }.to_string_lossy();
-    match CString::new(transliterate(&s)) {
-        Ok(c) => c.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-/// Returns suggestions joined by '\n' as a heap C string; free with hb_free.
-#[no_mangle]
-pub extern "C" fn hb_suggest(prefix: *const c_char) -> *mut c_char {
-    if prefix.is_null() { return std::ptr::null_mut(); }
-    let s = unsafe { CStr::from_ptr(prefix) }.to_string_lossy();
-    match CString::new(suggest(&s).join("\n")) {
-        Ok(c) => c.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-/// Returns Bangla suggestions joined by '\n' as a heap C string; free with hb_free.
-#[no_mangle]
-pub extern "C" fn hb_suggest_bangla(roman: *const c_char) -> *mut c_char {
-    if roman.is_null() { return std::ptr::null_mut(); }
-    let s = unsafe { CStr::from_ptr(roman) }.to_string_lossy();
-    match CString::new(suggest_bangla(&s).join("\n")) {
-        Ok(c) => c.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn hb_free(ptr: *mut c_char) {
-    if !ptr.is_null() { unsafe { drop(CString::from_raw(ptr)); } }
+pub fn suggest_bangla(roman: &str) -> Vec<String> {
+    suggest_bangla_refs(roman)
+        .as_slice()
+        .iter()
+        .map(|w| w.to_string())
+        .collect()
 }
 
 // ---------- JNI entry points ----------
@@ -464,12 +563,25 @@ unsafe fn string_to_jstring(env: JNIEnv, s: &str) -> JString {
     }
 }
 
+/// Panic safety net at the JNI boundary: every core function is pure
+/// (no global state), so catching a panic and returning a fallback
+/// cannot leave anything inconsistent, and the keyboard keeps working
+/// instead of the IME process dying. Requires panic = "unwind" in
+/// Cargo.toml (measured cost ~3 KB of .so); with panic = "abort" this
+/// would be a no-op. Allocation failure and stack overflow still
+/// abort, as everywhere in Rust.
+fn guarded<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
 #[no_mangle]
 pub extern "C" fn Java_com_nakib_halkaboard_RustCore_transliterate(
     env: JNIEnv, _class: JObject, input: JString,
 ) -> JString {
     let s = unsafe { jstring_to_string(env, input) };
-    unsafe { string_to_jstring(env, &transliterate(&s)) }
+    // Fallback mirrors RustCore.transliterateSafe: the input unchanged.
+    let out = guarded(s.clone(), || transliterate(&s));
+    unsafe { string_to_jstring(env, &out) }
 }
 
 #[no_mangle]
@@ -477,7 +589,11 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_suggest(
     env: JNIEnv, _class: JObject, prefix: JString,
 ) -> JString {
     let s = unsafe { jstring_to_string(env, prefix) };
-    unsafe { string_to_jstring(env, &suggest(&s).join("\n")) }
+    let out = guarded(String::new(), || {
+        let (words, n) = suggest_refs(&s);
+        join_lines(&words[..n])
+    });
+    unsafe { string_to_jstring(env, &out) }
 }
 
 #[no_mangle]
@@ -485,7 +601,10 @@ pub extern "C" fn Java_com_nakib_halkaboard_RustCore_suggestBangla(
     env: JNIEnv, _class: JObject, roman: JString,
 ) -> JString {
     let s = unsafe { jstring_to_string(env, roman) };
-    unsafe { string_to_jstring(env, &suggest_bangla(&s).join("\n")) }
+    let out = guarded(String::new(), || {
+        join_lines(suggest_bangla_refs(&s).as_slice())
+    });
+    unsafe { string_to_jstring(env, &out) }
 }
 
 #[cfg(test)]
@@ -569,6 +688,54 @@ mod tests {
         for must in ["আছো", "ঢাকা", "ভালো", "টাকা", "কম্পিউটার", "ভাই", "কেমন", "আমি"] {
             assert!(BANGLA_WORDS.binary_search(&must).is_ok(), "{must}");
         }
+    }
+    #[test]
+    fn best_selection_matches_collect_and_sort() {
+        // Bounded top-N must equal collect + stable sort + take,
+        // including tie order and candidates that miss the cut.
+        let mut best = Best::new(2);
+        for (rank, w) in [(5, "a"), (3, "b"), (5, "c"), (1, "d"), (3, "e")] {
+            best.consider(rank, w);
+        }
+        let mut out = Top4::new();
+        best.drain_into(&mut out);
+        assert_eq!(out.as_slice(), ["d", "b"]);
+
+        let mut best = Best::new(4);
+        for (rank, w) in [(2, "a"), (2, "b"), (1, "c"), (2, "d"), (1, "e"), (3, "f")] {
+            best.consider(rank, w);
+        }
+        let mut out = Top4::new();
+        best.drain_into(&mut out);
+        assert_eq!(out.as_slice(), ["c", "e", "a", "b"]);
+
+        let mut best = Best::new(0);
+        best.consider(0, "x");
+        let mut out = Top4::new();
+        best.drain_into(&mut out);
+        assert!(out.is_empty());
+    }
+    #[test]
+    fn bangla_suggestion_order_unchanged() {
+        // Exact lists (content and order) from before the bounded
+        // top-4 selection replaced collect + sort.
+        assert_eq!(suggest_bangla("bha"), ["ভাই", "ভালো", "ভালোবাসা", "ভাবি"]);
+        assert_eq!(suggest_bangla("ami"), ["আমরা", "আমটা", "আমগুলো"]);
+        assert_eq!(suggest_bangla("a"), ["আমি", "আপনি", "আমরা", "আপনারা"]);
+        assert_eq!(suggest_bangla("korc"), ["করছি", "করছো", "করছেন", "করছে"]);
+        assert_eq!(suggest_bangla("kemn"), ["কেমন", "কেমনে", "কমেন্ট", "কামান"]);
+    }
+    #[test]
+    fn guarded_falls_back_on_panic() {
+        assert_eq!(guarded(7, || 3), 3);
+        assert_eq!(guarded(7, || panic!("boom")), 7);
+        assert_eq!(guarded("ami".to_string(), || panic!("boom")), "ami");
+    }
+    #[test]
+    fn avro_long_input_heap_path() {
+        // Over the 32-char stack buffer: same result as short inputs.
+        assert_eq!(avro_parse(&"bha".repeat(11)), "ভা".repeat(11));
+        assert_eq!(transliterate("kemon acho bhalo"), "কেমন আছো ভালো");
     }
     #[test]
     fn bangla_suggestions() {
@@ -666,14 +833,15 @@ pub fn ease_out_cubic(t: f32) -> f32 {
 pub extern "C" fn Java_com_nakib_halkaboard_RustCore_themeColors(
     env: JNIEnv, _class: JObject, index: i32,
 ) -> JString {
-    unsafe { string_to_jstring(env, &theme_colors(index)) }
+    let out = guarded(String::new(), || theme_colors(index));
+    unsafe { string_to_jstring(env, &out) }
 }
 
 #[no_mangle]
 pub extern "C" fn Java_com_nakib_halkaboard_RustCore_clampSetting(
     _env: JNIEnv, _class: JObject, kind: i32, value: i32,
 ) -> i32 {
-    clamp_setting(kind, value)
+    guarded(value, || clamp_setting(kind, value))
 }
 
 #[cfg(test)]
