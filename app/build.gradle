@@ -50,3 +50,8 @@ android {
     // manual pipeline; the APK is ~440 KB smaller this way.
     packaging { jniLibs { useLegacyPackaging = true } }
 }
+
+dependencies {
+    // Unit tests only; nothing test-scoped ships in the APK.
+    testImplementation 'junit:junit:4.13.2'
+}

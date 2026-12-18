@@ -39,9 +39,15 @@ and leak-free so it always opens and never grows in the background:
   jsAvroPhonetic, differential-tested against the reference over a
   2,607-case corpus
 - **Suggestions** for both English and Bangla, in a slim suggestion bar
-- **Toolbar & clipboard** — Gboard-style toolbar with a clipboard panel
-  (last 10 copies)
-- **Voice typing** via the phone's own speech recognizer
+- **Toolbar & clipboard** — Gboard-style toolbar with a clipboard panel.
+  Clipboard history is **off by default** (opt-in in settings); when
+  enabled it keeps the last 10 copies (≤2000 chars each) on-device
+  only, never from password/sensitive fields, and disabling it or
+  tapping "Clear clipboard history" erases the stored history
+- **Voice typing** via the phone's own speech recognizer — recognition
+  is done by Android's configured speech service (not HalkaBoard),
+  which may process audio online under its own policy; HalkaBoard
+  itself records and stores no audio
 - **Calculator-style number pad** — opens from the toolbar `123` key and
   automatically in number / phone / numeric-password fields; `?123`
   opens symbols only
@@ -86,7 +92,13 @@ and leak-free so it always opens and never grows in the background:
 ## Build
 
 Prerequisites: JDK 17, Android SDK (platform 34, build-tools 34.0.0,
-NDK 26), Rust with the `aarch64-linux-android` target, Kotlin compiler.
+NDK 26.3.11579264), Rust (stable) with the `aarch64-linux-android`
+target, Kotlin compiler 1.9.24 (manual pipeline) — or Gradle 8.7
+(AGP 8.5.2; generate the wrapper once with
+`gradle wrapper --gradle-version 8.7` if you want `./gradlew`). The manual scripts are
+Linux-oriented; on Windows use the Gradle/Android Studio path.
+CI (`.github/workflows/ci.yml`) runs Rust fmt/clippy/tests and an
+Android unit-test + debug-APK build.
 
 ```sh
 export HALKABOARD_KEYSTORE_PASSWORD='<your keystore password>'
@@ -102,6 +114,17 @@ The signing keystore is **not committed to git**; its password is read
 from the `HALKABOARD_KEYSTORE_PASSWORD` environment variable. Updates
 must be signed with the same key or Android will refuse to install them
 over the old version — keep a private backup of the keystore.
+
+## Known limitations
+
+- arm64-only APK: 32-bit-only devices are not supported.
+- Play Protect shows a scan prompt for sideloaded keyboards; this
+  cannot be removed in code.
+- Voice recognition quality/privacy depends on the phone's speech
+  service; HalkaBoard adds no `RECORD_AUDIO`/`INTERNET` permission.
+- Tested on a Realme C11 (2 GB RAM) by the author; broader
+  real-device coverage (other OEM editors, password managers,
+  landscape, large screens) is still limited — reports welcome.
 
 ## Third-party licenses
 

@@ -29,6 +29,7 @@ rm -rf build/manual && mkdir -p build/manual/{res,gen,classes,dex}
   --manifest app/src/main/AndroidManifest.xml \
   --java build/manual/gen \
   --min-sdk-version 29 --target-sdk-version 34 \
+  -A app/src/main/assets \
   build/manual/res/res.zip
 # 2. code (Kotlin + generated R.java)
 find app/src/main/java build/manual/gen -name "*.kt" -o -name "*.java" > build/manual/sources.txt
