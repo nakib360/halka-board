@@ -126,11 +126,14 @@ class KeyboardView(context: Context) : View(context) {
     private val barTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xFFE8EBF0.toInt(); textAlign = Paint.Align.CENTER; textSize = 16f * density
     }
-    private val spaceGlyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeWidth = 1.75f * density
-        strokeCap = Paint.Cap.ROUND
+    // Space / dari glyphs are drawn as vectors, never font glyphs:
+    // U+2423 may be missing and the dari font glyph renders as an
+    // over-tall thin bar whose size/baseline vary by device font.
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
     }
-    private val spaceGlyphPath = android.graphics.Path()
+    private val glyphPath = android.graphics.Path()
     private val emojiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER; textSize = 26f * density
     }
@@ -624,17 +627,11 @@ class KeyboardView(context: Context) : View(context) {
             return
         }
         if (action == "SPACE" && mode == KbMode.NUMPAD) {
-            // draw the space glyph by hand (U+2423 may be missing
-            // from the device font): thin bracket, Lucide weight
-            val cx = p.rect.centerX(); val cy = p.rect.centerY()
-            val hw = 13f * density; val hh = 7f * density
-            spaceGlyphPaint.color = theme.text
-            spaceGlyphPath.reset()
-            spaceGlyphPath.moveTo(cx - hw, cy - hh)
-            spaceGlyphPath.lineTo(cx - hw, cy + hh)
-            spaceGlyphPath.lineTo(cx + hw, cy + hh)
-            spaceGlyphPath.lineTo(cx + hw, cy - hh)
-            canvas.drawPath(spaceGlyphPath, spaceGlyphPaint)
+            drawSpaceGlyph(canvas, p.rect.centerX(), p.rect.centerY())
+            return
+        }
+        if (action == "." && dariShown()) {
+            drawDariGlyph(canvas, p.rect.centerX(), p.rect.centerY())
             return
         }
         val label = when {
@@ -653,7 +650,7 @@ class KeyboardView(context: Context) : View(context) {
             action.length == 1 && action[0].isDigit() &&
                 (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode) ->
                 BN_DIGITS[action[0] - '0'].toString()
-            banglaMode && action == "." -> "।"
+            dariShown() && action == "." -> "।"
             else -> if (mode == KbMode.ALPHA && p.key.isLetter && shiftState > 0)
                 p.key.upperLabel else p.key.label
         }
@@ -672,6 +669,46 @@ class KeyboardView(context: Context) : View(context) {
         }
         tp.color = oldColor
         tp.textSize = oldSize
+    }
+
+    /** The "." key shows/inserts dari in Bangla; on the pad it
+     *  follows the pad's own digit-script toggle. */
+    private fun dariShown(): Boolean =
+        if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode
+
+    /**
+     * Space symbol ⎵ as a clean Lucide-weight bracket: a horizontal
+     * line with short vertical end ticks, optically centred (the
+     * line sits just below centre, ticks rise to just above it) so
+     * it reads as an icon, not a low underscore.
+     */
+    private fun drawSpaceGlyph(canvas: Canvas, cx: Float, cy: Float) {
+        val s = settings.textPct / 100f
+        val hw = 15f * density * s          // half width (30dp total)
+        val baseY = cy + 3.5f * density * s // horizontal line
+        val tickTop = cy - 3f * density * s // tick tips
+        glyphPaint.color = theme.text
+        glyphPaint.strokeWidth = 1.9f * density * s
+        glyphPath.reset()
+        glyphPath.moveTo(cx - hw, tickTop)
+        glyphPath.lineTo(cx - hw, baseY)
+        glyphPath.lineTo(cx + hw, baseY)
+        glyphPath.lineTo(cx + hw, tickTop)
+        canvas.drawPath(glyphPath, glyphPaint)
+    }
+
+    /**
+     * Dari । as a clean vertical stroke matched to the digit cap
+     * height beside it (taller on the pad, where digits are 1.35x),
+     * centred on the key — not the font glyph, which renders
+     * over-tall, hairline-thin and off-baseline.
+     */
+    private fun drawDariGlyph(canvas: Canvas, cx: Float, cy: Float) {
+        val s = settings.textPct / 100f
+        val halfH = (if (mode == KbMode.NUMPAD) 9f else 8f) * density * s
+        glyphPaint.color = theme.text
+        glyphPaint.strokeWidth = 2.1f * density * s
+        canvas.drawLine(cx, cy - halfH, cx, cy + halfH, glyphPaint)
     }
 
     private fun enterIcon(): KbIcon = when (enterAction) {
@@ -1021,7 +1058,7 @@ class KeyboardView(context: Context) : View(context) {
                 } else if (text.length == 1 && text[0].isDigit() &&
                     (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode)) {
                     text = BN_DIGITS[text[0] - '0'].toString() // show == insert
-                } else if (banglaMode && text == ".") {
+                } else if (dariShown() && text == ".") {
                     text = "।" // dari; long-press gives "." (see alternates)
                 }
                 l.onText(text)
@@ -1038,7 +1075,7 @@ class KeyboardView(context: Context) : View(context) {
         else if (text.length == 1 && text[0].isDigit() &&
             (if (mode == KbMode.NUMPAD) padBanglaDigits() else banglaMode))
             text = BN_DIGITS[text[0] - '0'].toString()
-        else if (banglaMode && text == ".") text = "।"
+        else if (dariShown() && text == ".") text = "।"
         previewText = listener?.previewText(text) ?: text
         previewPointerId = pointerId
         previewAnimStart = nowMs(); kickAnimation()
