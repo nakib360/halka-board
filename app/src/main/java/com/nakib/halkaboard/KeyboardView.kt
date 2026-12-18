@@ -208,8 +208,22 @@ class KeyboardView(context: Context) : View(context) {
     private val pillRect = RectF()
     private val scrollThumbRect = RectF()
     private val prefs = context.getSharedPreferences("halka", Context.MODE_PRIVATE)
-    private var recentEmojis: MutableList<String> =
-        (prefs.getString("recent_emoji", "") ?: "").split(' ').filter { it.isNotEmpty() }.toMutableList()
+    private var recentEmojis: MutableList<String> = loadRecentEmojis()
+
+    // A wrong-typed recent_emoji value (corrupt prefs / another
+    // version) makes getString throw ClassCastException; this runs in
+    // the view constructor, so one bad key would crash-loop the IME
+    // on every open. Fall back to empty, delete the bad key, and cap
+    // the loaded list at 40 like pickEmoji does.
+    private fun loadRecentEmojis(): MutableList<String> = try {
+        (prefs.getString("recent_emoji", "") ?: "")
+            .take(4096).split(' ').filter { it.isNotEmpty() }
+            .take(40).toMutableList()
+    } catch (_: Exception) {
+        try { prefs.edit().remove("recent_emoji").apply() }
+        catch (_: Exception) { /* default already returned */ }
+        mutableListOf()
+    }
 
     private val handler = Handler(Looper.getMainLooper())
 

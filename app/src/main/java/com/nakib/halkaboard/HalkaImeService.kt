@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.inputmethodservice.InputMethodService
-import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -17,7 +16,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Toast
 import org.json.JSONArray
-import java.io.InputStreamReader
+import java.lang.ref.WeakReference
 
 /**
  * HalkaBoard IME service. Thin Kotlin layer over the Rust core.
@@ -40,7 +39,9 @@ class HalkaImeService : InputMethodService(), KeyListener {
     private var currentFieldKey: String? = null
     private var currentNumericField = false
     private var newInputPending = true
-    private var lastAppliedView: KeyboardView? = null
+    // Weak: a recreated input view must not be kept alive by this
+    // identity check after the system drops it.
+    private var lastAppliedView: WeakReference<KeyboardView>? = null
     private var sensitiveField = false // password field: no suggestions/clip learning
     // Field the current voice request was launched from, so a result
     // can never land in a different (e.g. password) field.
@@ -54,6 +55,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
     private var autoShiftArmed = false
     private val composing = StringBuilder() // roman letters in Bangla mode
     private val currentWord = StringBuilder() // english word for suggestions
+    // True once a word outgrows the tracking cap: currentWord is
+    // reset and stays empty (no suggestions) until the word ends,
+    // so a giant word cannot make per-keystroke work grow O(n^2).
+    private var currentWordOverflow = false
     private var vibrator: Vibrator? = null
     private var buzzEffect: VibrationEffect? = null
     private var settings = KbSettings()
@@ -172,7 +177,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 settings.vibrationMs.toLong(), VibrationEffect.DEFAULT_AMPLITUDE)
         }
         composing.clear()
-        currentWord.clear()
+        clearCurrentWord()
         lastWasSpace = false
         lastSuggestPrefix = null
         lastBnPrefix = null
@@ -193,7 +198,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         // the previous field was left in (emoji/clipboard/symbols/pad),
         // while the same editor session keeps the user's manual mode.
         val view = keyboardView
-        val viewRecreated = view != null && view !== lastAppliedView
+        val viewRecreated = view != null && view !== lastAppliedView?.get()
         val newField = newInputPending || fieldKey != lastFieldKey ||
             viewRecreated || lastFieldKey == null
         if (newField) {
@@ -210,7 +215,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
             view.setMode(KbMode.ALPHA)
         }
         lastFieldKey = fieldKey
-        if (view != null) lastAppliedView = view
+        if (view != null) lastAppliedView = WeakReference(view)
         newInputPending = false
         // Catch copies made while the keyboard was hidden (Android 10+
         // only lets the focused IME read the clipboard) — never in a
@@ -250,7 +255,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     override fun onFinishInput() {
         commitComposing()
-        currentWord.clear()
+        clearCurrentWord()
         super.onFinishInput()
     }
 
@@ -277,13 +282,13 @@ class HalkaImeService : InputMethodService(), KeyListener {
         // M5: in a password/sensitive field never read the text before
         // the cursor and skip the suggestion reseeding IPC entirely.
         if (sensitiveField) {
-            if (currentWord.isNotEmpty()) currentWord.clear()
+            if (currentWord.isNotEmpty()) clearCurrentWord()
             return
         }
         if (composing.isEmpty() && !banglaMode) {
             // reseed suggestion word after cursor jump
             val before = currentInputConnection?.getTextBeforeCursor(32, 0)
-            currentWord.clear()
+            clearCurrentWord()
             if (!before.isNullOrEmpty()) {
                 var i = before.length
                 while (i > 0 && before[i - 1].isLetter()) i--
@@ -293,6 +298,11 @@ class HalkaImeService : InputMethodService(), KeyListener {
             }
             updateSuggestions()
         }
+    }
+
+    private fun clearCurrentWord() {
+        currentWord.clear()
+        currentWordOverflow = false
     }
 
     private fun buzz() {
@@ -371,10 +381,13 @@ class HalkaImeService : InputMethodService(), KeyListener {
     /**
      * First [MAX_CLIP_CHARS] chars of a clip, capped BEFORE any full
      * copy/coerce: plain text is sub-sequenced in place (no whole-clip
-     * toString), HTML is sliced before parsing, and a URI clip is
-     * streamed only up to the cap instead of coerceToText() loading
-     * the whole document. (The ClipData parcel itself is delivered by
-     * the system; this avoids every extra full-size copy after that.)
+     * toString) and HTML is sliced before parsing. URI and Intent
+     * clips are deliberately NOT added to history: reading a URI goes
+     * through a content provider on this (main) thread and can block
+     * for an unbounded time (ANR risk), and an Intent clip would need
+     * its whole toUri string built just to cap it. (The ClipData
+     * parcel itself is delivered by the system; this avoids every
+     * extra full-size copy after that.)
      */
     private fun cappedClipText(clip: ClipData): String? {
         val item = clip.getItemAt(0)
@@ -391,34 +404,8 @@ class HalkaImeService : InputMethodService(), KeyListener {
             return parsed?.subSequence(0, minOf(parsed.length, MAX_CLIP_CHARS))
                 ?.toString()
         }
-        item.uri?.let { uri ->
-            val isText = clip.description?.let { desc ->
-                (0 until desc.mimeTypeCount).any {
-                    desc.getMimeType(it)?.startsWith("text/") == true
-                }
-            } == true
-            if (!isText) return null
-            return readUriTextCapped(uri)
-        }
-        item.intent?.let { intent ->
-            return intent.toUri(Intent.URI_INTENT_SCHEME).take(MAX_CLIP_CHARS)
-        }
+        // URI / Intent clip: skipped on purpose (see above).
         return null
-    }
-
-    private fun readUriTextCapped(uri: Uri): String? {
-        val stream = contentResolver.openInputStream(uri) ?: return null
-        stream.use { input ->
-            val reader = InputStreamReader(input, Charsets.UTF_8)
-            val buf = CharArray(MAX_CLIP_CHARS)
-            var total = 0
-            while (total < MAX_CLIP_CHARS) {
-                val n = reader.read(buf, total, MAX_CLIP_CHARS - total)
-                if (n < 0) break
-                total += n
-            }
-            return String(buf, 0, total)
-        }
     }
 
     private fun syncClipboard() {
@@ -536,6 +523,19 @@ class HalkaImeService : InputMethodService(), KeyListener {
             // '.' joins composing: engine renders dari (taka. -> তাকা।)
             // and keeps "..." as "...", exactly like desktop Avro.
             // Preserve case: capitals carry Avro meaning (Shift+T = ট).
+            if (sensitiveField) {
+                // M5: password chars must never accumulate in the
+                // composing buffer; commit each one directly.
+                composing.clear()
+                clearCurrentWord()
+                ic.commitText(text, 1)
+                return
+            }
+            // Cap composing at 64: commit what we have and start a
+            // fresh word, so transliteration stays bounded instead
+            // of O(n^2) on one endless word. Normal words (< 64
+            // roman chars) are unaffected.
+            if (composing.length >= MAX_COMPOSING_CHARS) commitComposing()
             composing.append(text)
             updateComposing()
             return
@@ -543,10 +543,21 @@ class HalkaImeService : InputMethodService(), KeyListener {
         commitComposing()
         ic.commitText(text, 1)
         if (!banglaMode) {
-            if (text.length == 1 && text[0].isLetter()) {
-                currentWord.append(text.lowercase())
+            if (sensitiveField) {
+                // M5: never accumulate password chars for suggestions.
+                clearCurrentWord()
+            } else if (text.length == 1 && text[0].isLetter()) {
+                if (currentWordOverflow) {
+                    // Word already outgrew the cap; stay reset (and
+                    // suggestion-free) until it ends.
+                } else if (currentWord.length >= MAX_COMPOSING_CHARS) {
+                    clearCurrentWord()
+                    currentWordOverflow = true
+                } else {
+                    currentWord.append(text.lowercase())
+                }
             } else {
-                currentWord.clear()
+                clearCurrentWord()
             }
             updateSuggestions()
         }
@@ -587,7 +598,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 ic.deleteSurroundingText(1, 0)
                 ic.commitText(if (banglaMode) "। " else ". ", 1)
                 lastWasSpace = false
-                currentWord.clear()
+                clearCurrentWord()
                 keyboardView?.setSuggestions(emptyList())
                 maybeAutoCapitalize()
                 return
@@ -596,7 +607,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         ic.commitText(" ", 1)
         lastWasSpace = true
         lastSpaceTime = now
-        currentWord.clear()
+        clearCurrentWord()
         keyboardView?.setSuggestions(emptyList())
         maybeAutoCapitalize()
     }
@@ -604,7 +615,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onEnter() {
         buzz()
         commitComposing()
-        currentWord.clear()
+        clearCurrentWord()
         lastWasSpace = false
         keyboardView?.setSuggestions(emptyList())
         val ic = currentInputConnection ?: return
@@ -635,14 +646,14 @@ class HalkaImeService : InputMethodService(), KeyListener {
             if (selectionStart >= 0 && selectionEnd > selectionStart) {
                 ic.commitText("", 1)
                 selectionEnd = selectionStart
-                currentWord.clear()
+                clearCurrentWord()
                 return
             }
         } else if (!repeat) {
             val selected = ic.getSelectedText(0)
             if (!selected.isNullOrEmpty()) {
                 ic.commitText("", 1)
-                currentWord.clear()
+                clearCurrentWord()
                 keyboardView?.setSuggestions(emptyList())
                 return
             }
@@ -671,7 +682,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
             ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP,
                 KeyEvent.KEYCODE_DEL, 0, KeyEvent.META_CTRL_ON))
-            currentWord.clear()
+            clearCurrentWord()
             return
         }
         val before = ic.getTextBeforeCursor(64, 0) ?: return
@@ -680,7 +691,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         while (i > 0 && before[i - 1].isWhitespace()) i--
         while (i > 0 && !before[i - 1].isWhitespace()) i--
         ic.deleteSurroundingText(before.length - i, 0)
-        currentWord.clear()
+        clearCurrentWord()
         keyboardView?.setSuggestions(emptyList())
     }
 
@@ -700,7 +711,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         }
         if (currentWord.isNotEmpty()) ic.deleteSurroundingText(currentWord.length, 0)
         ic.commitText("$word ", 1)
-        currentWord.clear()
+        clearCurrentWord()
         keyboardView?.setSuggestions(emptyList())
     }
 
@@ -721,7 +732,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         lastWasSpace = false
         commitComposing()
         banglaMode = !banglaMode
-        currentWord.clear()
+        clearCurrentWord()
         lastSuggestPrefix = null
         lastBnPrefix = null
         keyboardView?.let {
@@ -805,7 +816,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         commitComposing()
         lastWasSpace = false
         ic.commitText(if (text.endsWith(" ")) text else "$text ", 1)
-        currentWord.clear()
+        clearCurrentWord()
         keyboardView?.setSuggestions(emptyList())
         maybeAutoCapitalize()
     }
@@ -822,7 +833,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         commitComposing()
         lastWasSpace = false
         ic.commitText(text, 1)
-        currentWord.clear()
+        clearCurrentWord()
         keyboardView?.setSuggestions(emptyList())
         maybeAutoCapitalize()
     }
@@ -843,8 +854,15 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onCursorMove(steps: Int, removeSpace: Boolean) {
         val ic = currentInputConnection ?: return
         if (removeSpace) {
-            // take back the space committed on touch-down
-            ic.deleteSurroundingText(1, 0)
+            // Take back the space committed on touch-down — but only
+            // if it really landed: some fields (e.g. numeric) reject
+            // the space, and deleting blindly would eat a digit.
+            // Never read the char in a password field; there the
+            // space (if accepted) simply stays and the cursor moves.
+            if (!sensitiveField &&
+                ic.getTextBeforeCursor(1, 0)?.toString() == " ") {
+                ic.deleteSurroundingText(1, 0)
+            }
             lastWasSpace = false
         }
         val keyCode = if (steps > 0) KeyEvent.KEYCODE_DPAD_RIGHT
@@ -858,5 +876,6 @@ class HalkaImeService : InputMethodService(), KeyListener {
     private companion object {
         const val MAX_CLIP_HISTORY = 10
         const val MAX_CLIP_CHARS = 2000
+        const val MAX_COMPOSING_CHARS = 64
     }
 }

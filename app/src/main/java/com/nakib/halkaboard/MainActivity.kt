@@ -137,7 +137,8 @@ class MainActivity : Activity() {
     private fun refreshPreview() {
         if (::previewView.isInitialized) previewView.invalidate()
         if (::previewThemeName.isInitialized) {
-            previewThemeName.text = KbSettings.THEME_NAMES[current.themeIndex]
+            previewThemeName.text = KbSettings.THEME_NAMES[
+                current.themeIndex.coerceIn(0, KbSettings.THEME_NAMES.lastIndex)]
         }
     }
 
@@ -157,7 +158,7 @@ class MainActivity : Activity() {
             setPadding(0, 2.dp(), 0, 0)
         })
         row.addView(titles, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(text("0.5.4", 12f, textSecondary, medium = true).apply {
+        row.addView(text("1.0.0", 12f, textSecondary, medium = true).apply {
             background = rounded(surface, 999, hairline)
             setPadding(10.dp(), 4.dp(), 10.dp(), 4.dp())
         })
@@ -581,7 +582,7 @@ class MainActivity : Activity() {
 
         card.addView(rowHeader(
             IconKind.INFO, "সংস্করণ", "Version · Rust core + Kotlin",
-            trailing = text("0.5.4", 14f, textSecondary, medium = true)
+            trailing = text("1.0.0", 14f, textSecondary, medium = true)
         ))
         card.addView(divider())
 
