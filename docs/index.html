@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HalkaBoard — A ~349 KB keyboard for 2 GB RAM phones</title>
+<meta name="description" content="HalkaBoard is a very low-RAM Android keyboard with English and Avro phonetic Bangla. ~349 KB APK, Rust core, nothing you type ever leaves your phone.">
+<meta property="og:title" content="HalkaBoard — the keyboard that always opens">
+<meta property="og:description" content="A ~349 KB Android keyboard with English + Avro phonetic Bangla, built for 2 GB RAM phones.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="logo.svg">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<style>
+:root{
+  --bg:#101216; --bg2:#16181d; --card:#1c1f26; --line:#2a2e38;
+  --text:#f2f3f5; --muted:#a7adb9; --accent:#f5a623; --accent-ink:#16181d;
+  --key:#262a33; --key-line:#343945; --radius:18px;
+}
+@media (prefers-color-scheme: light){
+  :root{
+    --bg:#faf7f1; --bg2:#ffffff; --card:#ffffff; --line:#e8e0d2;
+    --text:#1b1d22; --muted:#5c6270; --accent:#e08e00; --accent-ink:#ffffff;
+    --key:#f3efe6; --key-line:#e2dac8;
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Noto Sans Bengali",sans-serif;line-height:1.6;-webkit-font-smoothing:antialiased}
+a{color:var(--accent);text-decoration:none}
+.wrap{max-width:1060px;margin:0 auto;padding:0 20px}
+header{position:sticky;top:0;z-index:10;background:color-mix(in srgb,var(--bg) 88%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+.nav{display:flex;align-items:center;gap:12px;padding:12px 0}
+.nav img{width:34px;height:34px;border-radius:9px}
+.nav b{font-size:1.05rem;letter-spacing:.2px}
+.nav .sp{flex:1}
+.nav a.link{color:var(--muted);font-weight:600;font-size:.95rem;margin-left:18px}
+.nav a.link:hover{color:var(--text)}
+@media(max-width:640px){.nav a.link{display:none}}
+.hero{text-align:center;padding:64px 0 40px}
+.hero img.logo{width:104px;height:104px;border-radius:26px;box-shadow:0 18px 44px rgba(0,0,0,.35)}
+.hero h1{font-size:clamp(2.4rem,7vw,4rem);line-height:1.1;margin:22px 0 10px;letter-spacing:-.5px}
+.hero h1 .amber{color:var(--accent)}
+.hero p.tag{font-size:clamp(1.05rem,2.6vw,1.3rem);color:var(--muted);max-width:680px;margin:0 auto}
+.hero p.tag b{color:var(--text)}
+.badges{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin:22px 0 6px}
+.badge{border:1px solid var(--line);background:var(--card);border-radius:999px;padding:5px 14px;font-size:.85rem;font-weight:600;color:var(--muted)}
+.badge b{color:var(--accent)}
+.cta{display:flex;flex-wrap:wrap;gap:12px;justify-content:center;margin-top:26px}
+.btn{display:inline-flex;align-items:center;gap:9px;padding:14px 28px;border-radius:999px;font-weight:700;font-size:1rem;border:1px solid var(--line);color:var(--text);background:var(--card);transition:transform .15s ease,box-shadow .15s ease}
+.btn:hover{transform:translateY(-2px)}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;box-shadow:0 10px 28px rgba(245,166,35,.35)}
+.btn svg{width:19px;height:19px;flex:none}
+.note{color:var(--muted);font-size:.88rem;margin-top:14px}
+
+/* keyboard mockup */
+.phone{max-width:430px;margin:44px auto 8px;background:var(--bg2);border:1px solid var(--line);border-radius:34px;padding:16px 14px 18px;box-shadow:0 30px 70px rgba(0,0,0,.35)}
+.chat{display:flex;flex-direction:column;gap:8px;padding:6px 6px 14px;text-align:left}
+.bubble{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-radius:16px 16px 16px 4px;padding:8px 14px;font-size:.95rem;max-width:85%}
+.bubble.me{align-self:flex-end;background:var(--accent);color:var(--accent-ink);border-color:transparent;border-radius:16px 16px 4px 16px;font-weight:600}
+.bubble small{display:block;color:var(--muted);font-size:.75rem}
+.bubble.me small{color:inherit;opacity:.75}
+.suggest{display:flex;gap:6px;margin-bottom:8px}
+.suggest span{flex:1;text-align:center;background:var(--key);border:1px solid var(--key-line);border-radius:9px;padding:5px 0;font-size:.9rem}
+.suggest span.mid{color:var(--accent);font-weight:700}
+.krow{display:flex;gap:5px;margin-bottom:5px}
+.key{flex:1;background:var(--key);border:1px solid var(--key-line);border-bottom-width:2px;border-radius:9px;text-align:center;padding:11px 0;font-size:.98rem;font-weight:600;user-select:none}
+.key.wide{flex:1.6}
+.key.space{flex:4.6;color:var(--muted);font-size:.85rem}
+.key.fn{color:var(--muted);font-size:.82rem}
+.key.hit{background:var(--accent);color:var(--accent-ink);border-color:transparent}
+.mockcap{text-align:center;color:var(--muted);font-size:.85rem;margin-top:12px}
+
+section{padding:52px 0 8px}
+h2{font-size:clamp(1.6rem,4vw,2.2rem);letter-spacing:-.4px;margin-bottom:8px}
+h2 .amber{color:var(--accent)}
+.lead{color:var(--muted);max-width:720px;margin-bottom:26px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:22px}
+.card .ic{font-size:1.5rem;line-height:1;margin-bottom:12px}
+.card h3{font-size:1.05rem;margin-bottom:6px}
+.card p{color:var(--muted);font-size:.95rem}
+.card code,.lead code{background:var(--key);border:1px solid var(--key-line);border-radius:6px;padding:1px 7px;font-family:inherit;font-weight:700;color:var(--text)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin:8px 0 4px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:20px;text-align:center}
+.stat b{display:block;font-size:1.7rem;color:var(--accent);letter-spacing:-.5px}
+.stat span{color:var(--muted);font-size:.88rem}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;counter-reset:step}
+.step{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:22px}
+.step::before{counter-increment:step;content:counter(step);display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:50%;background:var(--accent);color:var(--accent-ink);font-weight:800;margin-bottom:12px}
+.step h3{font-size:1.05rem;margin-bottom:6px}
+.step p{color:var(--muted);font-size:.95rem}
+.warn{border:1px solid var(--accent);border-radius:var(--radius);padding:16px 20px;margin-top:16px;color:var(--muted);font-size:.95rem;background:color-mix(in srgb,var(--accent) 8%,transparent)}
+.warn b{color:var(--text)}
+details{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 20px;margin-bottom:10px}
+summary{cursor:pointer;font-weight:700}
+details p{color:var(--muted);margin-top:8px;font-size:.96rem}
+.final{text-align:center;padding:64px 0 20px}
+.final h2{margin-bottom:12px}
+footer{border-top:1px solid var(--line);margin-top:56px;padding:28px 0 40px;color:var(--muted);font-size:.92rem}
+footer .wrap{display:flex;flex-wrap:wrap;gap:10px 26px;align-items:center}
+footer img{width:26px;height:26px;border-radius:7px;vertical-align:-7px;margin-right:8px}
+footer .sp{flex:1}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <img src="logo.svg" alt="HalkaBoard logo">
+    <b>HalkaBoard</b>
+    <span class="sp"></span>
+    <a class="link" href="#why">Why</a>
+    <a class="link" href="#features">Features</a>
+    <a class="link" href="#install">Install</a>
+    <a class="link" href="#faq">FAQ</a>
+    <a class="link" href="https://github.com/nakib360/halka-board">GitHub</a>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <div class="hero">
+    <img class="logo" src="logo.svg" alt="HalkaBoard logo">
+    <h1>The keyboard that<br><span class="amber">always opens.</span></h1>
+    <p class="tag">HalkaBoard is a <b>~349 KB</b> Android keyboard with <b>English + Avro phonetic Bangla</b>, built for <b>2 GB RAM phones</b> where heavy keyboards refuse to open.</p>
+    <div class="badges">
+      <span class="badge"><b>~349 KB</b> APK</span>
+      <span class="badge"><b>Rust</b> core</span>
+      <span class="badge">Android <b>10+</b></span>
+      <span class="badge"><b>MIT</b> open source</span>
+      <span class="badge">No tracking</span>
+    </div>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/nakib360/halka-board/releases/latest">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>
+        Download APK
+      </a>
+      <a class="btn" href="https://github.com/nakib360/halka-board">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m8 6-6 6 6 6"/><path d="m16 6 6 6-6 6"/></svg>
+        View on GitHub
+      </a>
+    </div>
+    <p class="note">Free forever · arm64 phones · updates arrive by notification</p>
+
+    <div class="phone" aria-label="Illustration of the HalkaBoard keyboard">
+      <div class="chat">
+        <div class="bubble">Keyboard ta khulche na abar? 😩<small>heavy keyboard, 2 GB RAM</small></div>
+        <div class="bubble me">HalkaBoard lagiyechi — ekdom halka! 🎉<small>typed with Avro: ami → আমি</small></div>
+      </div>
+      <div class="suggest"><span>আমি</span><span class="mid">আমার</span><span>আমরা</span></div>
+      <div class="krow"><span class="key">q</span><span class="key">w</span><span class="key">e</span><span class="key">r</span><span class="key">t</span><span class="key">y</span><span class="key">u</span><span class="key">i</span><span class="key">o</span><span class="key">p</span></div>
+      <div class="krow"><span class="key">a</span><span class="key">s</span><span class="key">d</span><span class="key">f</span><span class="key">g</span><span class="key hit">h</span><span class="key">j</span><span class="key">k</span><span class="key">l</span></div>
+      <div class="krow"><span class="key fn wide">⇧</span><span class="key">z</span><span class="key">x</span><span class="key">c</span><span class="key">v</span><span class="key">b</span><span class="key">n</span><span class="key">m</span><span class="key fn wide">⌫</span></div>
+      <div class="krow"><span class="key fn">😊</span><span class="key fn">,</span><span class="key space">অভ্র</span><span class="key fn">.</span><span class="key fn wide">⏎</span></div>
+    </div>
+    <p class="mockcap">Keyboard illustration — the real one is even lighter.</p>
+  </div>
+
+  <section id="why">
+    <h2>Why <span class="amber">HalkaBoard?</span></h2>
+    <p class="lead">On a 2 GB RAM phone, mainstream keyboards get killed by the system and simply fail to open — usually right when you need to reply. HalkaBoard was built on exactly such a phone (a Realme C11), so every kilobyte and every allocation had to earn its place.</p>
+    <div class="stats">
+      <div class="stat"><b>~349 KB</b><span>whole APK — smaller than one photo</span></div>
+      <div class="stat"><b>2 GB</b><span>RAM phones are the target, not an afterthought</span></div>
+      <div class="stat"><b>0</b><span>trackers, ads or accounts</span></div>
+      <div class="stat"><b>2</b><span>languages: English + Avro Bangla</span></div>
+    </div>
+    <div class="grid" style="margin-top:14px">
+      <div class="card"><div class="ic">🪶</div><h3>Feather-light by design</h3><p>One Canvas-drawn view, no Compose, no WebView, no heavy libraries. Bounded memory everywhere — clipboard, emoji and suggestions are capped and released, so RAM never grows in the background.</p></div>
+      <div class="card"><div class="ic">🦀</div><h3>Rust core</h3><p>Avro transliteration and both suggestion engines run in a small native Rust library with near-zero per-keypress allocation. Fast typing, no jank, no leaks.</p></div>
+      <div class="card"><div class="ic">🔒</div><h3>Private by default</h3><p>Nothing you type ever leaves the phone. Clipboard history is off unless you turn it on, and password fields are never read, stored or suggested from.</p></div>
+    </div>
+  </section>
+
+  <section id="features">
+    <h2>Small size, <span class="amber">full keyboard</span></h2>
+    <p class="lead">Everything you expect from a modern keyboard — without the weight. Type Bangla the Avro way: <code>ami</code> → আমি, <code>kemon acho</code> → কেমন আছো, <code>bangla</code> → বাংলা.</p>
+    <div class="grid">
+      <div class="card"><div class="ic">অ</div><h3>Avro phonetic Bangla</h3><p>Real Avro rules, differential-tested against the reference over 2,607 cases. Capitals carry meaning — Shift+T = ট, Th = ঠ — and digits become ০–৯ in Bangla mode.</p></div>
+      <div class="card"><div class="ic">💡</div><h3>Suggestions</h3><p>English and Bangla word suggestions in a slim bar, powered by the Rust core. The current word stays in the middle, Gboard-style.</p></div>
+      <div class="card"><div class="ic">↔️</div><h3>Space-slide language switch</h3><p>Choose the classic EN/BN button, or Ridmik-style spacebar slide: a fast slide switches English ⇄ অভ্র, hold-then-slide moves the cursor.</p></div>
+      <div class="card"><div class="ic">📋</div><h3>Clipboard &amp; hold C / V</h3><p>Opt-in clipboard history (last 10 copies, on-device only). Hold <b>C</b> to copy the selection, hold <b>V</b> to paste — directly, no popup.</p></div>
+      <div class="card"><div class="ic">😊</div><h3>Full emoji panel</h3><p>The complete Emoji 15.1 set in 9 categories plus Recent, with skin-tone variants on long-press. Loaded only when opened, freed when closed.</p></div>
+      <div class="card"><div class="ic">🎙️</div><h3>Voice typing</h3><p>Uses your phone's own speech recognizer — HalkaBoard records and stores no audio, and needs no microphone permission.</p></div>
+      <div class="card"><div class="ic">🔢</div><h3>Calculator number pad</h3><p>A full number pad from the toolbar, opening automatically in number, phone and PIN fields. Symbols stay one tap away with ?123.</p></div>
+      <div class="card"><div class="ic">🎨</div><h3>Themes &amp; settings</h3><p>Preset themes, keyboard size and typing options with live preview — in English or বাংলা, your choice is remembered.</p></div>
+      <div class="card"><div class="ic">🔔</div><h3>Gentle auto-update</h3><p>Once a day the app checks GitHub for a new release. If one exists, a notification offers it — tap, watch the progress in the notification, tap Install. Can be turned off.</p></div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Install in <span class="amber">a minute</span></h2>
+    <p class="lead">HalkaBoard is distributed as a direct APK from GitHub Releases — no store account needed.</p>
+    <div class="steps">
+      <div class="step"><h3>Download</h3><p>Tap <a href="https://github.com/nakib360/halka-board/releases/latest">Download APK</a> above and get the latest <b>HalkaBoard-x.y.z.apk</b> (~349 KB).</p></div>
+      <div class="step"><h3>Install</h3><p>Open the file and allow “install from unknown sources” if Android asks. It installs over older HalkaBoard versions, keeping your settings.</p></div>
+      <div class="step"><h3>Turn it on</h3><p>Open HalkaBoard, enable it as a keyboard, then select it as your current keyboard. Type anywhere — EN/BN or space-slide switches language.</p></div>
+    </div>
+    <div class="warn"><b>Play Protect may show a scan prompt</b> — that's normal for keyboards installed outside the Play Store. Choose <b>“Install anyway / Install without scanning”</b> and wait for the install to finish. HalkaBoard is open source; you can read every line of code on GitHub.</div>
+  </section>
+
+  <section id="faq">
+    <h2>Questions</h2>
+    <p class="lead">Short answers, no fine print.</p>
+    <details><summary>Which phones does it run on?</summary><p>Android 10 or newer on a 64-bit (arm64) phone — which covers almost every phone sold in the last several years, including 2 GB RAM models like the Realme C11 it was built and tested on. 32-bit-only devices are not supported.</p></details>
+    <details><summary>Does anything I type leave my phone?</summary><p>No. The keyboard itself never touches the network. The only network use is the optional once-a-day update check against GitHub — turn it off in Settings → Updates and the app makes no network requests at all. Clipboard history is off by default, and password fields are never read or stored.</p></details>
+    <details><summary>How do updates work?</summary><p>When a new version is released on GitHub, you get a notification. Tap it and the download progress shows in the notification itself — the app doesn't even open — then the system installer appears and you tap Install. You can also check manually anytime in Settings → Updates → Check now.</p></details>
+    <details><summary>Is it really free?</summary><p>Yes — free and open source under the MIT license. No ads, no premium tier, no account. If it helps your phone feel new again, a star on GitHub is the best thanks.</p></details>
+    <details><summary>Why is it so much smaller than other keyboards?</summary><p>Because it was built for a phone where big keyboards die. A Rust core instead of heavy frameworks, one drawn view instead of hundreds, R8-minified code, and a hard rule: every feature must justify its kilobytes and its RAM.</p></details>
+  </section>
+
+  <div class="final">
+    <h2>Give your phone its keyboard back.</h2>
+    <p class="lead" style="margin:0 auto 8px">~349 KB. One minute to install. Opens every time.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/nakib360/halka-board/releases/latest">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m6 11 6 6 6-6"/><path d="M4 21h16"/></svg>
+        Download HalkaBoard
+      </a>
+    </div>
+  </div>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <span><img src="logo.svg" alt="">HalkaBoard — made by <b>Nakib</b> in Bangladesh 🇧🇩</span>
+    <span class="sp"></span>
+    <a href="https://github.com/nakib360/halka-board">GitHub</a>
+    <a href="https://github.com/nakib360/halka-board/releases">Releases</a>
+    <a href="https://github.com/nakib360/halka-board/blob/main/LICENSE">MIT License</a>
+  </div>
+</footer>
+
+</body>
+</html>
