@@ -179,13 +179,24 @@ class KeyboardView(context: Context) : View(context) {
     // Space-slide language switching (settings.langSwitchSlide):
     // the space is deferred like pad space, so a slide can switch
     // language without inserting-then-removing a space (safe in
-    // password/numeric fields too). spaceSlid = threshold crossed,
-    // language already switched exactly once for this gesture;
-    // spaceFlushed = another key landed first, so the deferred
-    // space was committed early (typing order preserved) and this
-    // gesture can no longer slide.
+    // password/numeric fields too). One gesture, two intents,
+    // decided once at the slide threshold:
+    //  - FAST slide (movement starts promptly and crosses the
+    //    threshold quickly) = switch language exactly once
+    //    (spaceSlid);
+    //  - HOLD then slide, or a slow slide = move the cursor
+    //    (spaceCursorLocked), same accounting as button mode.
+    // A stationary hold before moving locks cursor intent, so a
+    // fast slide AFTER holding can never flip the language by
+    // accident; a slow start likewise stays cursor even if the
+    // finger speeds up later. spaceFlushed = another key landed
+    // first, so the deferred space was committed early (typing
+    // order preserved) and this gesture can no longer slide.
     private var spaceSlid = false
     private var spaceFlushed = false
+    private var spaceDownTime = 0L
+    private var spaceMoveStartTime = 0L // first |dx| > 8dp; 0 = still held
+    private var spaceCursorLocked = false
     // Hold-C copy / hold-V paste: c/v do NOT fire on touch-down.
     // Firing would replace the very selection the user wants to
     // copy (and insert a stray v before a paste). The letter is
@@ -497,6 +508,8 @@ class KeyboardView(context: Context) : View(context) {
         spaceSwiped = false; spaceDeferred = false
         spaceRemoved = false; spaceConsistent = true
         spaceSlid = false; spaceFlushed = false
+        spaceDownTime = 0L; spaceMoveStartTime = 0L
+        spaceCursorLocked = false
     }
 
     /**
@@ -803,23 +816,28 @@ class KeyboardView(context: Context) : View(context) {
         fun letters(s: String): List<Key> =
             s.map { Key(it.toString(), it.toString(), 1f, ALT[it.toString()] ?: emptyList()) }
         fun keys(s: List<String>): List<Key> = s.map { Key(it, it) }
+        // Bottom row total weight is 11.6, so one weight unit is
+        // width/11.6 while a letter key is width/10: emoji, comma
+        // and period carry weight 1.16 to match a letter key's
+        // width exactly, and the spacebar gives up the difference
+        // (total unchanged, so no other key moves or resizes).
         fun bottomRow(symLabel: String, symAction: String): List<Key> = listOf(
             Key(symLabel, symAction, 1.5f),
             Key("EN", "LANG", 1.1f),
-            Key("", "EMOJI", 1f),
-            Key(",", ",", 0.9f),
-            Key("English", "SPACE", 4.6f),
-            Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+            Key("", "EMOJI", 1.16f),
+            Key(",", ",", 1.16f),
+            Key("English", "SPACE", 3.92f),
+            Key(".", ".", 1.16f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
             Key("", "ENTER", 1.6f)
         )
         // Space-slide mode: no EN/BN button; its 1.1 weight goes to
-        // the spacebar (4.6 -> 5.7), everything else identical.
+        // the spacebar (3.92 -> 5.02), everything else identical.
         fun bottomRowSlide(symLabel: String, symAction: String): List<Key> = listOf(
             Key(symLabel, symAction, 1.5f),
-            Key("", "EMOJI", 1f),
-            Key(",", ",", 0.9f),
-            Key("English", "SPACE", 5.7f),
-            Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+            Key("", "EMOJI", 1.16f),
+            Key(",", ",", 1.16f),
+            Key("English", "SPACE", 5.02f),
+            Key(".", ".", 1.16f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
             Key("", "ENTER", 1.6f)
         )
         val ALPHA_ROWS: List<List<Key>> = listOf(
@@ -894,9 +912,9 @@ class KeyboardView(context: Context) : View(context) {
             listOf(
                 Key("ABC", "ABC", 1.6f),
                 Key("EN", "LANG", 1.1f),
-                Key(",", ",", 0.9f),
-                Key("English", "SPACE", 4.6f),
-                Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+                Key(",", ",", 1.22f),
+                Key("English", "SPACE", 3.96f),
+                Key(".", ".", 1.22f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
                 Key("", "DEL", 1.5f),
                 Key("", "ENTER", 1.6f)
             )
@@ -904,9 +922,9 @@ class KeyboardView(context: Context) : View(context) {
         val EMOJI_BOTTOM_SLIDE: List<List<Key>> = listOf(
             listOf(
                 Key("ABC", "ABC", 1.6f),
-                Key(",", ",", 0.9f),
-                Key("English", "SPACE", 5.7f),
-                Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+                Key(",", ",", 1.22f),
+                Key("English", "SPACE", 5.06f),
+                Key(".", ".", 1.22f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
                 Key("", "DEL", 1.5f),
                 Key("", "ENTER", 1.6f)
             )
@@ -1221,14 +1239,19 @@ class KeyboardView(context: Context) : View(context) {
         val oldColor = tp.color
         val oldSize = tp.textSize
         if (mode == KbMode.NUMPAD && label.length == 1) tp.textSize = oldSize * 1.35f
-        if (action == "SPACE") tp.color = theme.muted
+        // Spacebar label (English/অভ্র) sits smaller than letter
+        // labels: it names the mode, it is not typed text. The
+        // ‹ › hints share the size; oldSize is restored below.
+        if (action == "SPACE") {
+            tp.color = theme.muted
+            tp.textSize = oldSize * 0.78f
+        }
         val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
         canvas.drawText(label, p.rect.centerX(), ty, tp)
         if (action == "SPACE" && (spaceSwiped || settings.langSwitchSlide)) {
-            // ‹ › hint: accent while swipe-moving the cursor
-            // (button mode); always-on muted in space-slide mode so
-            // the slide affordance is discoverable, accent once the
-            // slide has switched language.
+            // ‹ › hint: accent while swipe-moving the cursor;
+            // always-on muted in space-slide mode so the slide
+            // affordance is discoverable.
             tp.color = if (spaceSwiped) accentColor else theme.muted
             canvas.drawText("‹", p.rect.left + 18f * density, ty, tp)
             canvas.drawText("›", p.rect.right - 18f * density, ty, tp)
@@ -1710,7 +1733,7 @@ class KeyboardView(context: Context) : View(context) {
         invalidateRect(previewRect)
     }
 
-    private fun handleDown(pointerId: Int, x: Float, y: Float) {
+    private fun handleDown(pointerId: Int, x: Float, y: Float, eventTime: Long) {
         // A held deferred space (pad / space-slide) commits before
         // this new touch edits anything, preserving typing order.
         // Same for a held deferred c/v letter.
@@ -1870,6 +1893,7 @@ class KeyboardView(context: Context) : View(context) {
             resetSpaceGesture()
             spacePointerId = pointerId
             spaceStartX = x
+            spaceDownTime = eventTime
             spaceDeferred = mode == KbMode.NUMPAD || settings.langSwitchSlide
             deferSpace = spaceDeferred
         }
@@ -2122,7 +2146,7 @@ class KeyboardView(context: Context) : View(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val i = event.actionIndex
-                handleDown(event.getPointerId(i), event.getX(i), event.getY(i))
+                handleDown(event.getPointerId(i), event.getX(i), event.getY(i), event.eventTime)
             }
             MotionEvent.ACTION_MOVE -> {
                 if (mode == KbMode.CLIPBOARD && clipTouchActive) {
@@ -2142,95 +2166,138 @@ class KeyboardView(context: Context) : View(context) {
                 }
                 if (spacePointerId >= 0 && !spaceFlushed) {
                     val i = event.findPointerIndex(spacePointerId)
-                    if (i >= 0 && settings.langSwitchSlide) {
-                        // Space-slide mode: crossing the threshold
-                        // switches language exactly once for this
-                        // gesture (either direction); releasing or
-                        // sliding back never switches again, and
-                        // cursor-swipe is off in this mode. The
-                        // toggle relayouts via setBanglaMode, which
-                        // dismisses touch state — so mark slid
-                        // BEFORE the call and touch no gesture state
-                        // after it. Spacebar label (English/অভ্র)
-                        // flips + haptic buzz = the feedback.
+                    if (i >= 0) {
                         val dx = event.getX(i) - spaceStartX
-                        if (!spaceSlid &&
-                            kotlin.math.abs(dx) >= 32f * density) {
-                            spaceSlid = true
-                            spaceSwiped = true
-                            listener?.onLanguageToggle()
-                            invalidate()
-                        }
-                    } else if (i >= 0) {
-                        val dx = event.getX(i) - spaceStartX
-                        val threshold = 26f * density
-                        val stepPx = 15f * density
-                        val steps = if (kotlin.math.abs(dx) <= threshold) 0
-                            else {
-                                val n = ((kotlin.math.abs(dx) - threshold) / stepPx).toInt() + 1
-                                if (dx > 0) n else -n
-                            }
-                        if (steps != spaceTargetSteps) {
-                            val first = !spaceSwiped
-                            spaceSwiped = true
-                            spaceTargetSteps = steps
-                            // Send only what the cursor still owes:
-                            // if earlier steps clamped at a boundary
-                            // (net != target), this re-converges on
-                            // the finger instead of overshooting on
-                            // the way back to centre. Capped at the
-                            // service's per-call step limit so issued
-                            // and applied can never silently diverge;
-                            // any remainder is sent on the next MOVE.
-                            val delta = (steps - spaceNetSteps).coerceIn(-50, 50)
-                            // First step takes back the touch-down
-                            // space — but only if one was committed.
-                            // Deferred pad space was not (M12), so
-                            // the cursor move deletes nothing.
-                            val removeSpace = first && !spaceDeferred
-                            if (delta != 0 || removeSpace) {
-                                val l = listener
-                                if (l == null) {
-                                    spaceNetSteps += delta
-                                    if (removeSpace) spaceRemoved = true
-                                } else {
-                                    // Reset the reused holder to the
-                                    // assumed values first: a listener
-                                    // that only sets known=true (or
-                                    // nothing) can never leak a stale
-                                    // outcome from the previous move.
-                                    spaceOutcome.known = false
-                                    spaceOutcome.actualDelta = delta
-                                    spaceOutcome.spaceRemoved = removeSpace
-                                    l.onCursorMoveTracked(delta, removeSpace, spaceOutcome)
-                                    if (spaceOutcome.known) {
-                                        spaceNetSteps += spaceOutcome.actualDelta
-                                        if (removeSpace)
-                                            spaceRemoved = spaceOutcome.spaceRemoved
-                                    } else {
-                                        // Assumed-accepted fallback for
-                                        // the cursor delta: reverse
-                                        // exactly what was issued,
-                                        // consistency-gated. The
-                                        // spaceRemoved report is still
-                                        // honoured on its own: the
-                                        // service knows whether it
-                                        // really deleted the space
-                                        // (it does not in password /
-                                        // numeric fields) even when it
-                                        // cannot measure the DPAD
-                                        // delta synchronously.
-                                        spaceNetSteps += delta
-                                        if (removeSpace)
-                                            spaceRemoved =
-                                                spaceOutcome.spaceRemoved
-                                    }
+                        // Slide mode: decide the gesture's intent
+                        // ONCE, before any cursor step is issued.
+                        // Fast slide = language; hold-then-slide
+                        // or slow slide = cursor. Button mode
+                        // skips this: every swipe is cursor, as
+                        // before.
+                        var decided = !settings.langSwitchSlide ||
+                            spaceCursorLocked || spaceSlid
+                        var languageSwitched = false
+                        if (!decided) {
+                            val now = event.eventTime
+                            if (spaceMoveStartTime == 0L &&
+                                kotlin.math.abs(dx) > 8f * density) {
+                                spaceMoveStartTime = now
+                                // Held still first: cursor intent,
+                                // however fast the slide after.
+                                if (now - spaceDownTime >= 220L) {
+                                    spaceCursorLocked = true
+                                    decided = true
                                 }
                             }
-                            // Only the space key redraws (‹ › hint),
-                            // not the whole keyboard per step.
-                            val sp = pointerKeys[spacePointerId]
-                            if (sp != null) invalidateRect(sp.rect) else invalidate()
+                            if (!decided &&
+                                kotlin.math.abs(dx) >= 32f * density) {
+                                val moveMs = if (spaceMoveStartTime == 0L) 0L
+                                    else now - spaceMoveStartTime
+                                if (moveMs <= 200L) {
+                                    // Fast slide: switch language
+                                    // exactly once. The toggle
+                                    // relayouts via setBanglaMode,
+                                    // which dismisses touch state
+                                    // — mark slid BEFORE the call
+                                    // and touch no gesture state
+                                    // after it. Spacebar label
+                                    // flip + haptic = feedback.
+                                    spaceSlid = true
+                                    spaceSwiped = true
+                                    languageSwitched = true
+                                    listener?.onLanguageToggle()
+                                    invalidate()
+                                } else {
+                                    // Slow slide: cursor intent
+                                    // for the rest of the gesture.
+                                    spaceCursorLocked = true
+                                    decided = true
+                                }
+                            }
+                        }
+                        if (decided && !languageSwitched) {
+                            val threshold = 26f * density
+                            val stepPx = 15f * density
+                            val steps = if (kotlin.math.abs(dx) <= threshold) 0
+                                else {
+                                    val n = ((kotlin.math.abs(dx) - threshold) / stepPx).toInt() + 1
+                                    if (dx > 0) n else -n
+                                }
+                            if (steps != spaceTargetSteps) {
+                                val first = !spaceSwiped
+                                spaceSwiped = true
+                                spaceTargetSteps = steps
+                                // Send only what the cursor still
+                                // owes: if earlier steps clamped
+                                // at a boundary (net != target),
+                                // this re-converges on the finger
+                                // instead of overshooting on the
+                                // way back to centre. Capped at
+                                // the service's per-call step
+                                // limit so issued and applied can
+                                // never silently diverge; any
+                                // remainder is sent on the next
+                                // MOVE.
+                                val delta = (steps - spaceNetSteps).coerceIn(-50, 50)
+                                // First step takes back the
+                                // touch-down space — but only if
+                                // one was committed. Deferred
+                                // space (pad M12 / slide mode)
+                                // was not, so the cursor move
+                                // deletes nothing.
+                                val removeSpace = first && !spaceDeferred
+                                if (delta != 0 || removeSpace) {
+                                    val l = listener
+                                    if (l == null) {
+                                        spaceNetSteps += delta
+                                        if (removeSpace) spaceRemoved = true
+                                    } else {
+                                        // Reset the reused holder
+                                        // to the assumed values
+                                        // first: a listener that
+                                        // only sets known=true (or
+                                        // nothing) can never leak
+                                        // a stale outcome from the
+                                        // previous move.
+                                        spaceOutcome.known = false
+                                        spaceOutcome.actualDelta = delta
+                                        spaceOutcome.spaceRemoved = removeSpace
+                                        l.onCursorMoveTracked(delta, removeSpace, spaceOutcome)
+                                        if (spaceOutcome.known) {
+                                            spaceNetSteps += spaceOutcome.actualDelta
+                                            if (removeSpace)
+                                                spaceRemoved = spaceOutcome.spaceRemoved
+                                        } else {
+                                            // Assumed-accepted
+                                            // fallback for the
+                                            // cursor delta: reverse
+                                            // exactly what was
+                                            // issued, consistency-
+                                            // gated. The
+                                            // spaceRemoved report
+                                            // is still honoured on
+                                            // its own: the service
+                                            // knows whether it
+                                            // really deleted the
+                                            // space (it does not in
+                                            // password / numeric
+                                            // fields) even when it
+                                            // cannot measure the
+                                            // DPAD delta
+                                            // synchronously.
+                                            spaceNetSteps += delta
+                                            if (removeSpace)
+                                                spaceRemoved =
+                                                    spaceOutcome.spaceRemoved
+                                        }
+                                    }
+                                }
+                                // Only the space key redraws
+                                // (‹ › hint), not the whole
+                                // keyboard per step.
+                                val sp = pointerKeys[spacePointerId]
+                                if (sp != null) invalidateRect(sp.rect) else invalidate()
+                            }
                         }
                     }
                 }

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.1.0</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
+  <strong>Version 1.1.1</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
 </p>
 
 ## Why HalkaBoard?
@@ -59,15 +59,15 @@ and leak-free so it always opens and never grows in the background:
   language; your choice is remembered
 - **Two ways to switch English ⇄ অভ্র** (Settings → Layout):
   the EN/BN button (default; spacebar swipe moves the cursor), or
-  Ridmik-style **spacebar slide** — slide left/right on the
-  spacebar to switch language, no EN/BN key and a wider spacebar
-  (spacebar slide then switches language instead of moving the
-  cursor)
+  Ridmik-style **spacebar slide** — no EN/BN key and a wider
+  spacebar; a **fast slide** switches language, while
+  **hold-then-slide** (or a slow slide) moves the cursor, so
+  both gestures coexist
 - **Hold C to copy** the selected text, **hold V to paste** —
   a Copy/Paste popup confirms the hold; both are blocked in
   password/sensitive fields, and copied text enters clipboard
   history only if that opt-in is on
-- Spacebar-swipe cursor movement (EN/BN-button mode),
+- Spacebar-swipe cursor movement (both language-switch modes),
   double-space দাঁড়ি/period, auto-capitalization, adaptive Enter
   key (Search/Go/Send/Done/Next)
 - Minimal thin-line vector icons (Lucide paths) — no emoji glyphs as UI
@@ -75,7 +75,7 @@ and leak-free so it always opens and never grows in the background:
 
 ## Install
 
-1. Download `HalkaBoard-1.1.0.apk` from the
+1. Download `HalkaBoard-1.1.1.apk` from the
    [Releases](https://github.com/nakib360/halka-board/releases) page.
 2. Install it (allow "install from unknown sources" if asked).
    Google Play Protect may show a scan prompt for sideloaded keyboards —
@@ -85,9 +85,10 @@ and leak-free so it always opens and never grows in the background:
    current keyboard.
 4. Type anywhere. The EN/BN key toggles English ⇄ অভ্র (Avro) and
    the spacebar shows the active mode — or switch to spacebar
-   slide in Settings → Layout and slide on the spacebar instead.
+   slide in Settings → Layout: fast slide switches language,
+   hold-then-slide moves the cursor.
 
-> Note: the 1.1.0 APK is arm64-only (64-bit phones). It will not install
+> Note: the 1.1.1 APK is arm64-only (64-bit phones). It will not install
 > on 32-bit-only devices.
 
 ## Architecture

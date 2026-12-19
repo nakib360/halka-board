@@ -107,7 +107,7 @@ class MainActivity : Activity() {
         buildTypingSection(content)
         buildFeaturesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.1.0", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.1.1", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -417,9 +417,9 @@ class MainActivity : Activity() {
     /**
      * Language-switch choice: EN/BN button (default) vs spacebar
      * slide. Segmented pill + a plain explanation of the selected
-     * system, including the cursor-swipe trade-off, so the choice
-     * is transparent before it is made. Persisted immediately;
-     * the pinned preview shows the bottom row either way.
+     * system, so the choice is transparent before it is made.
+     * Persisted immediately; the pinned preview shows the bottom
+     * row either way.
      */
     private fun buildLangSwitchBlock(): LinearLayout {
         val block = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -454,13 +454,14 @@ class MainActivity : Activity() {
                     if (selected) rounded(accent, 999) else null
             }
             explanation.text = if (current.langSwitchSlide) tr(
-                "Slide left or right on the spacebar to switch " +
-                    "English ⇄ বাংলা. No EN/BN key — the spacebar " +
-                    "gets wider. Spacebar slide then switches " +
-                    "language instead of moving the cursor.",
-                "স্পেসবারে বাঁয়ে/ডানে slide করলেই English ⇄ বাংলা " +
-                    "বদলে যাবে। EN/BN বাটন থাকবে না — স্পেসবার বড় " +
-                    "হবে। তখন space slide-এ কার্সর সরবে না, ভাষা বদলাবে।"
+                "No EN/BN key — the spacebar gets wider. " +
+                    "Fast slide on the spacebar switches " +
+                    "English ⇄ বাংলা; hold the spacebar, then " +
+                    "slide, to move the cursor.",
+                "EN/BN বাটন থাকবে না — স্পেসবার বড় হবে। " +
+                    "স্পেসবারে দ্রুত slide করলে English ⇄ বাংলা " +
+                    "বদলাবে; স্পেসবার ধরে রেখে slide করলে " +
+                    "কার্সর সরবে।"
             ) else tr(
                 "EN/BN key sits on the bottom row. Sliding on " +
                     "the spacebar moves the cursor.",
@@ -1244,7 +1245,8 @@ class MainActivity : Activity() {
             textPaint.textSize = 14.dp().toFloat() * s.textPct / 100f
 
             fun key(l: Float, top: Float, kw: Float, label: String?,
-                    fill: Int, labelColor: Int, icon: KbIcon? = null) {
+                    fill: Int, labelColor: Int, icon: KbIcon? = null,
+                    labelScale: Float = 1f) {
                 paint.style = Paint.Style.FILL
                 paint.color = withAlpha(fill, s.keyAlphaPct)
                 canvas.drawRoundRect(RectF(l, top, l + kw, top + keyH), corner, corner, paint)
@@ -1253,8 +1255,11 @@ class MainActivity : Activity() {
                     Icons.draw(canvas, icon, cx, cy, min(18.dp().toFloat(), keyH * 0.72f), labelColor)
                 } else if (label != null) {
                     textPaint.color = labelColor
+                    val oldSize = textPaint.textSize
+                    textPaint.textSize = oldSize * labelScale
                     canvas.drawText(label, cx,
                         cy - (textPaint.descent() + textPaint.ascent()) / 2f, textPaint)
+                    textPaint.textSize = oldSize
                 }
             }
 
@@ -1288,28 +1293,30 @@ class MainActivity : Activity() {
                     null, t.special, t.text, KbIcon.BACKSPACE)
             }
 
-            // bottom row: EN, globe, space, comma, enter (accent)
+            // Bottom row mirrors the real keyboard (weights
+            // scaled to a 10-unit row): ?123, [EN/BN], emoji,
+            // comma, space, period, enter. Emoji/comma/period
+            // match a letter key's width; spacebar label smaller.
             run {
                 val top = cursorY + (keyH + gap) * (rowIdx + 3)
                 val unit = (w - pad * 2 - gap * 9) / 10f
                 var x = pad
                 fun bottomKey(units: Float, label: String?, fill: Int,
-                              labelColor: Int, icon: KbIcon? = null) {
+                              labelColor: Int, icon: KbIcon? = null,
+                              labelScale: Float = 1f) {
                     val kw = unit * units + gap * (units - 1)
-                    key(x, top, kw, label, fill, labelColor, icon)
+                    key(x, top, kw, label, fill, labelColor, icon, labelScale)
                     x += kw + gap
                 }
-                if (s.langSwitchSlide) {
-                    // No EN/BN key; its width goes to the spacebar.
-                    bottomKey(1f, null, t.special, t.text, KbIcon.GLOBE)
-                    bottomKey(6f, "বাংলা", t.key, t.muted)
-                } else {
-                    bottomKey(1.5f, "EN", t.special, t.text)
-                    bottomKey(1f, null, t.special, t.text, KbIcon.GLOBE)
-                    bottomKey(4.5f, "বাংলা", t.key, t.muted)
-                }
-                bottomKey(1f, ",", t.special, t.text)
-                bottomKey(2f, null, accentColor, accentInk, KbIcon.ENTER)
+                bottomKey(1.29f, "?123", t.special, t.text)
+                if (!s.langSwitchSlide)
+                    bottomKey(0.95f, "EN", t.special, t.text)
+                bottomKey(1f, null, t.special, t.text, KbIcon.EMOJI)
+                bottomKey(1f, ",", t.key, t.text)
+                bottomKey(if (s.langSwitchSlide) 4.33f else 3.38f,
+                    "বাংলা", t.key, t.muted, labelScale = 0.78f)
+                bottomKey(1f, ".", t.key, t.text)
+                bottomKey(1.38f, null, accentColor, accentInk, KbIcon.ENTER)
             }
 
             canvas.restore()
