@@ -107,7 +107,7 @@ class MainActivity : Activity() {
         buildTypingSection(content)
         buildFeaturesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.1.1", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.1.2", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })

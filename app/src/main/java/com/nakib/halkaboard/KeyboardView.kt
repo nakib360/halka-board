@@ -48,13 +48,6 @@ interface KeyListener {
     fun onCopySelection() {}
     fun onPasteClipboard() {}
     /**
-     * Alternate chosen from the hold-C/V popup (ç / / :). The base
-     * letter was deferred and never committed, so this inserts the
-     * alternate directly (committing any composing word first) —
-     * unlike [onAlternate], which replaces a committed base letter.
-     */
-    fun onHoldAlternate(text: String) { onText(text) }
-    /**
      * Spacebar swipe: move cursor [steps] chars (negative = left).
      * [removeSpace] is true on the first step of a swipe, when the
      * space committed on touch-down must be taken back.
@@ -200,10 +193,11 @@ class KeyboardView(context: Context) : View(context) {
     // Hold-C copy / hold-V paste: c/v do NOT fire on touch-down.
     // Firing would replace the very selection the user wants to
     // copy (and insert a stray v before a paste). The letter is
-    // deferred instead: tap (release before the hold popup)
-    // inserts it, hold shows the Copy/Paste popup, and another
-    // key landing first flushes it early so fast typing keeps
-    // its order — same model as deferred space above.
+    // deferred instead: tap (release before the hold threshold)
+    // inserts it, holding past the threshold copies/pastes
+    // directly (no popup, no release needed), and another key
+    // landing first flushes it early so fast typing keeps its
+    // order — same model as deferred space above.
     private var pendingPointerId = -1
     private var pendingText: String? = null
     private val spaceOutcome = CursorMoveOutcome()
@@ -547,22 +541,20 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     /**
-     * Another pointer landed while c/v is held: insert the letter
-     * now (typing order) and cancel its hold popup, so no Copy/
-     * Paste can fire after typing has moved on. If the hold popup
-     * is already showing, copy/paste intent is clear — drop the
-     * letter instead of inserting it into the selection.
+     * Another pointer landed while c/v is held (before the hold
+     * threshold): insert the letter now (typing order) and cancel
+     * the pending copy/paste, so it cannot fire after typing has
+     * moved on. Once the hold has fired, pending is already
+     * cleared and this is a no-op.
      */
     private fun flushPendingLetter() {
         if (pendingPointerId < 0) return
-        val popupShowing = altPopup.isNotEmpty() &&
-            altPointerId == pendingPointerId
         if (altPointerId == pendingPointerId) {
             longPressRunnable?.let { handler.removeCallbacks(it) }
             longPressRunnable = null
             altPointerId = -1
         }
-        if (popupShowing) clearPendingLetter() else insertPendingLetter()
+        insertPendingLetter()
     }
 
     /**
@@ -789,10 +781,11 @@ class KeyboardView(context: Context) : View(context) {
             "j" to listOf("+"), "k" to listOf("("),
             "l" to listOf("ł", ")"),
             "z" to listOf("ź", "ż", "!"), "x" to listOf("?"),
-            // Hold C = copy selection, hold V = paste (first popup
-            // cell, pre-selected); the old alternates stay reachable
-            // by sliding to them in the same popup.
-            "c" to listOf("COPY", "ç", "/"), "v" to listOf("PASTE", ":"),
+            // c/v have NO alternates popup: holding c copies the
+            // selection and holding v pastes, directly at the hold
+            // threshold (see handleDown). The old popup put the
+            // finger over the middle cell (ç), so any tiny move
+            // re-selected ç instead of Copy and the copy never ran.
             "b" to listOf(";"), "n" to listOf("ñ", "'"),
             "m" to listOf("\"")
         )
@@ -1084,20 +1077,7 @@ class KeyboardView(context: Context) : View(context) {
                     if (idx == altSelected) popupSelPaint else popupPaint)
                 textPaint.color = theme.text
                 val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
-                if (p.key.action == "COPY" || p.key.action == "PASTE") {
-                    // Hold-C/V cell: thin Lucide icon + word, never
-                    // an emoji glyph.
-                    val copy = p.key.action == "COPY"
-                    Icons.draw(canvas,
-                        if (copy) KbIcon.COPY else KbIcon.CLIPBOARD,
-                        p.rect.left + 20f * density, p.rect.centerY(),
-                        20f * density, fadeColor(theme.text))
-                    smallTextPaint.color = theme.text
-                    canvas.drawText(if (copy) "Copy" else "Paste",
-                        p.rect.centerX() + 10f * density, ty, smallTextPaint)
-                } else {
-                    canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
-                }
+                canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
             }
             canvas.restoreToCount(sc)
         }
@@ -1938,6 +1918,28 @@ class KeyboardView(context: Context) : View(context) {
             }
             repeatRunnable = repeat
             handler.postDelayed(repeat, 350)
+        } else if (deferLetter) {
+            // Hold C/V: fire copy/paste DIRECTLY at the 400 ms
+            // threshold — no popup, no waiting for release. The
+            // timer reuses longPressRunnable/altPointerId so every
+            // existing cancellation path (touch-up, another key
+            // landing, ACTION_CANCEL, keyboard hidden) stops it.
+            // Clearing pending first means release inserts no
+            // stray c/v, and a second finger flush is a no-op.
+            altPointerId = pointerId
+            val copy = p.key.action == "c"
+            longPressRunnable = Runnable {
+                if (pointerKeys[pointerId] != p ||
+                    pendingPointerId != pointerId) return@Runnable
+                clearPendingLetter()
+                longPressRunnable = null
+                altPointerId = -1
+                hidePreview(pointerId)
+                markSpaceInconsistent()
+                if (copy) listener?.onCopySelection()
+                else listener?.onPasteClipboard()
+            }
+            handler.postDelayed(longPressRunnable!!, 400L)
         } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
             // ?123 opens the symbols layout only (tap or long-press);
             // the number pad opens from the toolbar 123 icon or
@@ -1948,11 +1950,7 @@ class KeyboardView(context: Context) : View(context) {
                 // BN punctuation key inserts dari; "." is its first alternate
                 val alts = if (banglaMode && p.key.action == ".") DARI_ALTS
                 else p.key.alternates
-                // Copy/Paste cells carry icon + word: wider cells.
-                val copyPaste = alts.firstOrNull() == "COPY" ||
-                    alts.firstOrNull() == "PASTE"
-                val pw = if (copyPaste) 68f * density
-                    else minOf(width / alts.size.toFloat(), 52f * density)
+                val pw = minOf(width / alts.size.toFloat(), 52f * density)
                 var startX = (p.rect.centerX() - pw * alts.size / 2)
                     .coerceIn(gapH, width - pw * alts.size - gapH)
                 // top row (number row): popup below the key, else above
@@ -1964,16 +1962,13 @@ class KeyboardView(context: Context) : View(context) {
                     startX += pw
                     Placed(Key(a, a), r)
                 }
-                // Copy/Paste (and dari ".") pre-select the first
-                // cell, so a plain hold-release copies/pastes.
-                altSelected = if (copyPaste ||
-                    (banglaMode && p.key.action == ".")) 0 else alts.size / 2
+                // Dari "." pre-selects the first cell, so a plain
+                // hold-release inserts it.
+                altSelected = if (banglaMode && p.key.action == ".") 0
+                    else alts.size / 2
                 invalidate()
             }
-            // Hold-C/V fires at 400 ms; other alternates keep 350.
-            val holdMs = if (p.key.action == "c" || p.key.action == "v")
-                400L else 350L
-            handler.postDelayed(longPressRunnable!!, holdMs)
+            handler.postDelayed(longPressRunnable!!, 350L)
         }
     }
 
@@ -2041,36 +2036,16 @@ class KeyboardView(context: Context) : View(context) {
             if (!cancelled && altPopup.isNotEmpty() && altSelected >= 0) {
                 markSpaceInconsistent()
                 val action = altPopup[altSelected].key.action
-                when {
-                    action == "COPY" -> {
-                        clearPendingLetter() // letter never inserted
-                        listener?.onCopySelection()
-                    }
-                    action == "PASTE" -> {
-                        clearPendingLetter()
-                        listener?.onPasteClipboard()
-                    }
-                    pendingPointerId == pointerId -> {
-                        // c/v alternate (ç / / :): the base letter
-                        // was deferred, never committed, so insert
-                        // the alternate directly — onAlternate would
-                        // delete the previous character instead, and
-                        // plain onText would feed ':'/'ç' into Avro
-                        // composing in Bangla mode.
-                        clearPendingLetter()
-                        if (shiftState == 1) { shiftState = 0; invalidate() }
-                        listener?.onHoldAlternate(action)
-                    }
-                    else -> listener?.onAlternate(action)
-                }
+                listener?.onAlternate(action)
             } else if (cancelled && pendingPointerId == pointerId) {
                 clearPendingLetter() // cancelled hold inserts nothing
             }
             if (altPopup.isNotEmpty()) { altPopup = emptyList(); altSelected = -1; invalidate() }
             altPointerId = -1
         }
-        // Deferred c/v tap: released before the hold popup (or the
-        // popup was dismissed without a choice) — insert the letter.
+        // Deferred c/v tap: released before the hold threshold —
+        // insert the letter. (If the hold fired, pending is clear
+        // and nothing is inserted.)
         if (pendingPointerId == pointerId) {
             if (cancelled) clearPendingLetter() else insertPendingLetter()
         }

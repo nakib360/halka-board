@@ -1080,30 +1080,23 @@ class HalkaImeService : InputMethodService(), KeyListener {
         saveClipHistory()
     }
 
-    override fun onHoldAlternate(text: String) {
-        // ç / / : from the hold-C/V popup: commit the composing
-        // word as-is, then the alternate literally — never through
-        // Avro composing (':' would become বিসর্গ) and never by
-        // deleting a base letter that was never inserted.
-        buzz()
-        val ic = currentInputConnection ?: return
-        lastWasSpace = false
-        commitComposing(ic)
-        try { ic.commitText(text, 1) } catch (_: Exception) { return }
-        clearCurrentWord()
-        keyboardView?.setSuggestions(emptyList())
-    }
-
     // ---------- hold-C copy / hold-V paste ----------
     /**
-     * Copy the current selection (hold C). Blocked in password/
-     * sensitive fields — the selected text there is never read.
-     * Prefers the editor's own copy action, so a huge selection is
-     * never materialised in this process; falls back to reading
-     * the selection and setting the clip directly. Clipboard
-     * history still only collects it when the user opted in, via
-     * syncClipboard's existing gates (opt-in, non-sensitive field,
-     * sensitive-clip marker).
+     * Copy the current selection (hold C, fires directly at the
+     * hold threshold — no popup). Blocked in password/sensitive
+     * fields — the selected text there is never read.
+     *
+     * Reliable path first: read the selection and set the clip
+     * directly. The editor's own copy action
+     * (performContextMenuAction) is only a fallback for a huge
+     * selection, because some editors report success without
+     * actually copying, and tracked selection indices can be
+     * stale (selection made before this keyboard opened), so a
+     * known-empty index pair must not veto a real selection.
+     * Composing is NOT committed first: commitText would replace
+     * the very selection being copied. Clipboard history still
+     * only collects when the user opted in, via syncClipboard's
+     * existing gates.
      */
     override fun onCopySelection() {
         if (sensitiveField) {
@@ -1114,34 +1107,42 @@ class HalkaImeService : InputMethodService(), KeyListener {
             return
         }
         val ic = currentInputConnection ?: return
-        commitComposing(ic)
-        // Tracked indices prove a selection without reading it.
-        // Known-empty selection: light feedback, nothing copied
-        // (an editor copy action with no selection must not claim
-        // success or disturb the clipboard). Unknown indices fall
-        // through to the getSelectedText check below.
         val lo = minOf(selectionStart, selectionEnd)
         val hi = maxOf(selectionStart, selectionEnd)
-        if (lo >= 0 && hi == lo) {
-            Toast.makeText(this,
-                if (banglaMode) "আগে লেখা সিলেক্ট করো"
-                else "Select text first",
-                Toast.LENGTH_SHORT).show()
-            return
-        }
-        val copied = if (lo >= 0 && hi > lo) try {
-            ic.performContextMenuAction(android.R.id.copy)
-        } catch (_: Exception) { false } else false
-        if (copied) {
-            buzz()
-            syncClipboard() // history only if opted in (gated inside)
-            Toast.makeText(this,
-                if (banglaMode) "কপি হয়েছে" else "Copied",
-                Toast.LENGTH_SHORT).show()
-            return
+        val trackedLen = if (lo >= 0 && hi > lo) hi - lo else 0
+        // Huge tracked selection: let the editor copy it so the
+        // text is never materialised in this process.
+        if (trackedLen > MAX_COPY_CHARS) {
+            val copied = try {
+                ic.performContextMenuAction(android.R.id.copy)
+            } catch (_: Exception) { false }
+            if (copied) {
+                buzz()
+                syncClipboard()
+                Toast.makeText(this,
+                    if (banglaMode) "কপি হয়েছে" else "Copied",
+                    Toast.LENGTH_SHORT).show()
+                return
+            }
+            // fall through to the direct read (capped below)
         }
         val selected = try { ic.getSelectedText(0) } catch (_: Exception) { null }
         if (selected.isNullOrEmpty()) {
+            // Direct read found nothing; if indices claim a
+            // selection, give the editor action one chance.
+            if (trackedLen > 0) {
+                val copied = try {
+                    ic.performContextMenuAction(android.R.id.copy)
+                } catch (_: Exception) { false }
+                if (copied) {
+                    buzz()
+                    syncClipboard()
+                    Toast.makeText(this,
+                        if (banglaMode) "কপি হয়েছে" else "Copied",
+                        Toast.LENGTH_SHORT).show()
+                    return
+                }
+            }
             Toast.makeText(this,
                 if (banglaMode) "আগে লেখা সিলেক্ট করো"
                 else "Select text first",

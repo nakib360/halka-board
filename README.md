@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.1.1</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
+  <strong>Version 1.1.2</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
 </p>
 
 ## Why HalkaBoard?
@@ -64,8 +64,8 @@ and leak-free so it always opens and never grows in the background:
   **hold-then-slide** (or a slow slide) moves the cursor, so
   both gestures coexist
 - **Hold C to copy** the selected text, **hold V to paste** —
-  a Copy/Paste popup confirms the hold; both are blocked in
-  password/sensitive fields, and copied text enters clipboard
+  both fire directly at the hold threshold, no popup; both are
+  blocked in password/sensitive fields, and copied text enters clipboard
   history only if that opt-in is on
 - Spacebar-swipe cursor movement (both language-switch modes),
   double-space দাঁড়ি/period, auto-capitalization, adaptive Enter
@@ -75,7 +75,7 @@ and leak-free so it always opens and never grows in the background:
 
 ## Install
 
-1. Download `HalkaBoard-1.1.1.apk` from the
+1. Download `HalkaBoard-1.1.2.apk` from the
    [Releases](https://github.com/nakib360/halka-board/releases) page.
 2. Install it (allow "install from unknown sources" if asked).
    Google Play Protect may show a scan prompt for sideloaded keyboards —
@@ -88,7 +88,7 @@ and leak-free so it always opens and never grows in the background:
    slide in Settings → Layout: fast slide switches language,
    hold-then-slide moves the cursor.
 
-> Note: the 1.1.1 APK is arm64-only (64-bit phones). It will not install
+> Note: the 1.1.2 APK is arm64-only (64-bit phones). It will not install
 > on 32-bit-only devices.
 
 ## Architecture
