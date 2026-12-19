@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.1.2</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
+  <strong>Version 1.2.0</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
 </p>
 
 ## Why HalkaBoard?
@@ -23,8 +23,10 @@ and leak-free so it always opens and never grows in the background:
 - **Rust core** — transliteration and suggestions run in a small native
   library with near-zero per-keypress allocation
 - **One Canvas-drawn view** — no Compose, no WebView, no AndroidX
-- **Only one permission: `VIBRATE`** — no `INTERNET`, no
-  `RECORD_AUDIO`; nothing you type leaves the phone
+- **Minimal permissions** — `VIBRATE`, plus `INTERNET` used only
+  for the once-a-day GitHub update check (Settings → Updates; turn
+  it off and the app makes no network requests). No
+  `RECORD_AUDIO`; nothing you type ever leaves the phone
 - **Bounded memory everywhere** — clipboard history, recent emoji and
   suggestions are all capped; emoji data is released when the panel closes
 
@@ -72,10 +74,15 @@ and leak-free so it always opens and never grows in the background:
   key (Search/Go/Send/Done/Next)
 - Minimal thin-line vector icons (Lucide paths) — no emoji glyphs as UI
   icons
+- **Update check** — once a day the app asks GitHub whether a newer
+  Release exists; if so, an English notification offers the update
+  (tap → download → system installer). Release APK assets must be
+  named `HalkaBoard-<version>.apk` under tag `v<version>`. The
+  keyboard itself never touches the network
 
 ## Install
 
-1. Download `HalkaBoard-1.1.2.apk` from the
+1. Download `HalkaBoard-1.2.0.apk` from the
    [Releases](https://github.com/nakib360/halka-board/releases) page.
 2. Install it (allow "install from unknown sources" if asked).
    Google Play Protect may show a scan prompt for sideloaded keyboards —
@@ -88,7 +95,7 @@ and leak-free so it always opens and never grows in the background:
    slide in Settings → Layout: fast slide switches language,
    hold-then-slide moves the cursor.
 
-> Note: the 1.1.2 APK is arm64-only (64-bit phones). It will not install
+> Note: the 1.2.0 APK is arm64-only (64-bit phones). It will not install
 > on 32-bit-only devices.
 
 ## Architecture
@@ -138,7 +145,8 @@ over the old version — keep a private backup of the keystore.
 - Play Protect shows a scan prompt for sideloaded keyboards; this
   cannot be removed in code.
 - Voice recognition quality/privacy depends on the phone's speech
-  service; HalkaBoard adds no `RECORD_AUDIO`/`INTERNET` permission.
+  service; HalkaBoard adds no `RECORD_AUDIO` permission. Its
+  `INTERNET` permission is used only by the optional update check.
 - Tested on a Realme C11 (2 GB RAM) by the author; broader
   real-device coverage (other OEM editors, password managers,
   landscape, large screens) is still limited — reports welcome.

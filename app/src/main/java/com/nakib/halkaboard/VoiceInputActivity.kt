@@ -96,7 +96,7 @@ class VoiceInputActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_PROMPT,
-                if (bangla) "বলো…" else "Speak now…")
+                "Speak now…")
         }
         // <queries> in the manifest makes the recognizer visible on
         // Android 11+; the try/catch covers devices without one anyway.
@@ -125,7 +125,7 @@ class VoiceInputActivity : Activity() {
     private fun toastNoRecognizer() {
         Toast.makeText(
             this,
-            if (bangla) "ভয়েস ইনপুট পাওয়া যাচ্ছে না" else "Voice input is not available",
+            "Voice input is not available",
             Toast.LENGTH_SHORT
         ).show()
     }

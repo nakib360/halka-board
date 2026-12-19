@@ -1424,8 +1424,7 @@ class KeyboardView(context: Context) : View(context) {
             barTextPaint.textSize = 15f * density
             barTextPaint.color = theme.muted
             canvas.drawText(
-                if (banglaMode) "কপি করা লেখা এখানে থাকবে"
-                else "Copied text will appear here",
+                "Copied text will appear here",
                 width / 2f, (top + bottom) / 2, barTextPaint)
             return
         }

@@ -106,8 +106,9 @@ class MainActivity : Activity() {
         buildLayoutSection(content)
         buildTypingSection(content)
         buildFeaturesSection(content)
+        buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.1.2", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.2.0", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -120,6 +121,12 @@ class MainActivity : Activity() {
             )
         })
         setContentView(root)
+        // Update check: app-open + once-a-day alarm, throttled to
+        // one network request per day inside UpdateCheck. Never on
+        // the keyboard path.
+        UpdateCheck.scheduleDaily(this)
+        UpdateCheck.maybeRequestNotificationPermission(this)
+        UpdateCheck.maybeCheck(this)
         refreshThemeSelection()
         refreshAccentSelection()
         refreshPreview()
@@ -627,6 +634,52 @@ class MainActivity : Activity() {
         parent.addView(card)
     }
 
+
+    private fun buildUpdatesSection(parent: LinearLayout) {
+        parent.addView(sectionHeader(tr("UPDATES", "আপডেট")))
+        val card = groupCard()
+        card.addView(toggleRow(
+            IconKind.CODE, tr("Check for updates", "আপডেট যাচাই"),
+            tr(
+                "Once a day, ask GitHub if a newer HalkaBoard " +
+                    "release exists and notify you. Nothing you " +
+                    "type is ever sent. Off = no network requests.",
+                "দিনে একবার GitHub-এ দেখে নতুন HalkaBoard " +
+                    "release এসেছে কিনা, এলে notification দেবে। " +
+                    "তুমি যা টাইপ করো তা কখনো পাঠানো হয় না। " +
+                    "বন্ধ করলে কোনো network request-ই হবে না।"
+            ), current.updateCheckOn
+        ) { on ->
+            current = current.copy(updateCheckOn = on); persist()
+            UpdateCheck.scheduleDaily(this)
+            if (on) {
+                UpdateCheck.maybeRequestNotificationPermission(this)
+                UpdateCheck.maybeCheck(this, force = true)
+            }
+        })
+        card.addView(divider())
+        val checkNow = rowHeader(
+            IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
+            tr("Current version: 1.2.0", "বর্তমান version: 1.2.0"),
+            trailing = ChevronView()
+        )
+        checkNow.isClickable = true
+        checkNow.foreground = ripple(0)
+        checkNow.setOnClickListener {
+            android.widget.Toast.makeText(
+                this, "Checking for updates…",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            UpdateCheck.maybeCheck(this, force = true) { message ->
+                android.widget.Toast.makeText(
+                    this, message, android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+        card.addView(checkNow)
+        parent.addView(card)
+    }
+
     private fun buildAboutSection(parent: LinearLayout) {
         parent.addView(sectionHeader(tr("ABOUT", "সম্পর্কে")))
         val card = groupCard()
@@ -636,8 +689,11 @@ class MainActivity : Activity() {
         privacy.addView(rowHeader(IconKind.SHIELD, tr("Privacy", "গোপনীয়তা"), tr("Nothing you type leaves your phone", "তুমি যা টাইপ করো তা ফোনের বাইরে যায় না"), verticalPadding = 14))
         privacy.addView(text(
             tr(
-                "No internet permission, no servers, no tracking. " +
-                    "Nothing you type ever leaves your phone. Clipboard " +
+                "Nothing you type ever leaves your phone — no " +
+                    "servers, no tracking. The internet permission " +
+                    "is used only for the once-a-day update check " +
+                    "on GitHub (Settings -> Updates; turn it off " +
+                    "and the app makes no network requests). Clipboard " +
                     "history is off unless you turn it on, and then keeps " +
                     "only your last 10 copied texts on this phone. " +
                     "Voice typing is the one exception: recognition is " +
@@ -645,9 +701,11 @@ class MainActivity : Activity() {
                     "and that service may process your voice online " +
                     "under its own policy. HalkaBoard never records or " +
                     "stores audio.",
-                "HalkaBoard-এর ইন্টারনেট পারমিশনই নেই। তুমি যা টাইপ করো " +
-                    "তা ফোনের বাইরে কোথাও যায় না — কোনো সার্ভার নেই, " +
-                    "কোনো ট্র্যাকিং নেই। ক্লিপবোর্ড হিস্ট্রি তুমি চালু না " +
+                "তুমি যা টাইপ করো তা ফোনের বাইরে কোথাও যায় না — " +
+                    "কোনো সার্ভার নেই, কোনো ট্র্যাকিং নেই। ইন্টারনেট " +
+                    "পারমিশন শুধু দিনে একবার GitHub-এ আপডেট যাচাইয়ের " +
+                    "জন্য (Settings -> আপডেট; বন্ধ করলে কোনো network " +
+                    "request-ই হবে না)। ক্লিপবোর্ড হিস্ট্রি তুমি চালু না " +
                     "করলে বন্ধই থাকে; চালু করলে শেষ ১০টি কপি করা লেখা " +
                     "শুধু এই ফোনেই থাকে। একমাত্র ব্যতিক্রম ভয়েস টাইপিং: " +
                     "শনাক্তকরণ HalkaBoard করে না, Android-এর স্পিচ সার্ভিস " +

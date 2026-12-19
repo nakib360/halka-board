@@ -8,6 +8,8 @@
 # rename them.
 -keep class com.nakib.halkaboard.MainActivity { *; }
 -keep class com.nakib.halkaboard.VoiceInputActivity { *; }
+-keep class com.nakib.halkaboard.UpdateActivity { *; }
+-keep class com.nakib.halkaboard.UpdateReceiver { *; }
 -keep class com.nakib.halkaboard.HalkaImeService { *; }
 
 # JNI bridge: the Rust core exports

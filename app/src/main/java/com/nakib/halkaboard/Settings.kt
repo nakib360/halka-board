@@ -38,7 +38,11 @@ data class KbSettings(
     // wider spacebar; spacebar swipe switches language instead of
     // moving the cursor).
     val langSwitchSlide: Boolean = false,
-    val appBangla: Boolean = true // app UI language: true = Bangla, false = English
+    val appBangla: Boolean = true, // app UI language: true = Bangla, false = English
+    // GitHub Release update check: on by default, user can turn it
+    // off in Settings -> Updates. When off, the app makes no network
+    // requests at all.
+    val updateCheckOn: Boolean = true
 ) {
     companion object {
         const val PREFS = "halka"
@@ -113,7 +117,8 @@ data class KbSettings(
                 accentOverride = p.safeInt("accent", 0, bad),
                 // Absent key (fresh install / reset) = EN/BN button.
                 langSwitchSlide = p.safeBoolean("lang_switch_slide", false, bad),
-                appBangla = p.safeBoolean("app_bangla", true, bad)
+                appBangla = p.safeBoolean("app_bangla", true, bad),
+                updateCheckOn = p.safeBoolean("update_check_on", true, bad)
             )
             if (bad.isNotEmpty()) {
                 try {
@@ -148,6 +153,7 @@ data class KbSettings(
                 .putInt("accent", s.accentOverride)
                 .putBoolean("lang_switch_slide", s.langSwitchSlide)
                 .putBoolean("app_bangla", s.appBangla)
+                .putBoolean("update_check_on", s.updateCheckOn)
                 .apply()
         }
 

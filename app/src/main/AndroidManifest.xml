@@ -1,11 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.nakib.halkaboard" android:versionCode="112" android:versionName="1.1.2">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.nakib.halkaboard" android:versionCode="120" android:versionName="1.2.0">
 
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Update check only (1.2.0): once a day the app asks GitHub
+         whether a newer Release exists, and downloads the APK if
+         the user taps the update notification. Nothing typed or
+         copied is ever sent. Can be turned off in Settings ->
+         Updates, after which the app makes no network requests. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <!-- Lets us check a system speech recognizer exists (Android 11+
          package visibility). Not a permission; voice itself runs in
-         the recognizer app, so no RECORD_AUDIO/INTERNET is needed. -->
+         the recognizer app, so no RECORD_AUDIO is needed. -->
     <queries>
         <intent>
             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
@@ -34,6 +44,23 @@
             android:exported="false"
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Update download/install screen (notification tap). -->
+        <activity
+            android:name=".UpdateActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:label="@string/app_name" />
+
+        <!-- Daily update-check alarm + re-arm after reboot. -->
+        <receiver
+            android:name=".UpdateReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="com.nakib.halkaboard.UPDATE_CHECK" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".HalkaImeService"

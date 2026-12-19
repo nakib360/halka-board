@@ -972,7 +972,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         KbSettings.save(this, settings)
         keyboardView?.applySettings(settings)
         Toast.makeText(this,
-            (if (banglaMode) "থিম: " else "Theme: ") + KbSettings.THEME_NAMES[next],
+            "Theme: " + KbSettings.THEME_NAMES[next],
             Toast.LENGTH_SHORT).show()
     }
 
@@ -982,8 +982,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         // speak/show the password and the result must never be parked.
         if (sensitiveField) {
             Toast.makeText(this,
-                if (banglaMode) "পাসওয়ার্ড ফিল্ডে ভয়েস ইনপুট বন্ধ"
-                else "Voice input is off in password fields",
+                "Voice input is off in password fields",
                 Toast.LENGTH_SHORT).show()
             return
         }
@@ -1001,8 +1000,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         } catch (_: Exception) {
             clearVoiceOrigin()
             Toast.makeText(this,
-                if (banglaMode) "ভয়েস ইনপুট পাওয়া যাচ্ছে না"
-                else "Voice input is not available",
+                "Voice input is not available",
                 Toast.LENGTH_SHORT).show()
         }
     }
@@ -1101,8 +1099,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onCopySelection() {
         if (sensitiveField) {
             Toast.makeText(this,
-                if (banglaMode) "পাসওয়ার্ড ফিল্ডে কপি বন্ধ"
-                else "Copy is off in password fields",
+                "Copy is off in password fields",
                 Toast.LENGTH_SHORT).show()
             return
         }
@@ -1120,7 +1117,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 buzz()
                 syncClipboard()
                 Toast.makeText(this,
-                    if (banglaMode) "কপি হয়েছে" else "Copied",
+                    "Copied",
                     Toast.LENGTH_SHORT).show()
                 return
             }
@@ -1138,14 +1135,13 @@ class HalkaImeService : InputMethodService(), KeyListener {
                     buzz()
                     syncClipboard()
                     Toast.makeText(this,
-                        if (banglaMode) "কপি হয়েছে" else "Copied",
+                        "Copied",
                         Toast.LENGTH_SHORT).show()
                     return
                 }
             }
             Toast.makeText(this,
-                if (banglaMode) "আগে লেখা সিলেক্ট করো"
-                else "Select text first",
+                "Select text first",
                 Toast.LENGTH_SHORT).show()
             return
         }
@@ -1159,7 +1155,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         buzz()
         syncClipboard()
         Toast.makeText(this,
-            if (banglaMode) "কপি হয়েছে" else "Copied",
+            "Copied",
             Toast.LENGTH_SHORT).show()
     }
 
@@ -1173,8 +1169,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     override fun onPasteClipboard() {
         if (sensitiveField) {
             Toast.makeText(this,
-                if (banglaMode) "পাসওয়ার্ড ফিল্ডে পেস্ট বন্ধ"
-                else "Paste is off in password fields",
+                "Paste is off in password fields",
                 Toast.LENGTH_SHORT).show()
             return
         }
@@ -1199,7 +1194,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         } catch (_: Exception) { null }
         if (text.isNullOrEmpty()) {
             Toast.makeText(this,
-                if (banglaMode) "ক্লিপবোর্ড খালি" else "Clipboard is empty",
+                "Clipboard is empty",
                 Toast.LENGTH_SHORT).show()
             return
         }
