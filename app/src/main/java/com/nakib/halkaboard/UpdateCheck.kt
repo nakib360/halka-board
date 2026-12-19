@@ -7,20 +7,19 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
-import android.view.Gravity
-import android.widget.LinearLayout
-import android.widget.ProgressBar
-import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.FileInputStream
@@ -28,23 +27,24 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * GitHub Release update check (1.2.0).
+ * GitHub Release update check + notification-only update flow.
  *
- * Deliberately tiny: no libraries, no WorkManager, no background
- * service. A check runs only when the settings app opens or from a
- * once-a-day inexact alarm, at most once per 24 hours, on a short
- * background thread that dies when done. The keyboard (IME) never
- * touches the network, so typing speed cannot be affected.
+ * Check: app-open or once-a-day inexact alarm, at most once per
+ * 24 h, tiny background thread. The keyboard (IME) never touches
+ * the network, so typing speed cannot be affected.
  *
- * The latest release tag is read from the redirect of
- * github.com/<repo>/releases/latest (no GitHub API, so no API rate
- * limit). The APK asset is expected to follow the project's naming
- * convention: HalkaBoard-<version>.apk under tag v<version>.
+ * Update (1.2.2): tapping the "update available" notification does
+ * NOT open the app. It starts [UpdateDownloadService] (a short
+ * foreground service; starting it from a notification tap is an
+ * explicit Android 12+ exemption), which downloads in the
+ * background and shows progress in the same notification. When the
+ * download is verified, the system installer is launched directly.
+ * If Android blocks that background activity launch (notification
+ * trampoline / BAL rules on some versions), the notification turns
+ * into "tap to install" instead of failing silently.
  *
- * Privacy: the only network traffic is that one redirect request
- * (and, after the user taps the notification, the APK download).
- * Nothing typed, copied or stored by the keyboard is ever sent.
- * The whole feature can be turned off in Settings -> Updates.
+ * Privacy: the only network traffic is the release check and, after
+ * the user taps, the APK download. Nothing typed or copied is sent.
  */
 object UpdateCheck {
 
@@ -55,9 +55,14 @@ object UpdateCheck {
     private const val KEY_LAST_CHECK = "update_last_check_ms"
     private const val KEY_NOTIFIED = "update_notified_version"
     private const val KEY_NOTIF_ASKED = "update_notif_permission_asked"
-    private const val CHANNEL_ID = "updates"
-    private const val NOTIFICATION_ID = 1200
+    const val CHANNEL_ID = "updates"
+    const val NOTIFICATION_ID = 1200
     private const val DAY_MS = 24L * 60 * 60 * 1000
+
+    const val ACTION_DOWNLOAD = "com.nakib.halkaboard.UPDATE_DOWNLOAD"
+    const val ACTION_INSTALL_STATUS =
+        "com.nakib.halkaboard.INSTALL_STATUS"
+    const val EXTRA_VERSION = "version"
 
     /** "v1.3.0" / "1.3" -> [1,3,0]; null if not a plain version. */
     fun parseVersion(raw: String?): IntArray? {
@@ -91,11 +96,6 @@ object UpdateCheck {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
-    /**
-     * Check at most once per 24 h unless [force] (manual "Check now"
-     * in Settings). [onResult] is called on the main thread with an
-     * English message, only for manual checks.
-     */
     fun maybeCheck(
         context: Context,
         force: Boolean = false,
@@ -110,14 +110,9 @@ object UpdateCheck {
         val now = System.currentTimeMillis()
         val last = try { p.getLong(KEY_LAST_CHECK, 0L) } catch (_: Exception) { 0L }
         if (!force && now - last < DAY_MS) return
-        // Stamp the attempt first so failures cannot hammer GitHub.
         try { p.edit().putLong(KEY_LAST_CHECK, now).apply() } catch (_: Exception) {}
         Thread {
-            val result = try {
-                fetchLatestTag()
-            } catch (_: Exception) {
-                null
-            }
+            val result = try { fetchLatestTag() } catch (_: Exception) { null }
             val main = Handler(Looper.getMainLooper())
             if (result == null) {
                 if (onResult != null) main.post {
@@ -145,7 +140,6 @@ object UpdateCheck {
         }.apply { isDaemon = true; name = "halka-update-check" }.start()
     }
 
-    /** HEAD the /releases/latest URL and read the tag it redirects to. */
     private fun fetchLatestTag(): String? {
         var conn: HttpURLConnection? = null
         try {
@@ -167,50 +161,84 @@ object UpdateCheck {
         }
     }
 
-    private fun notifyUpdate(context: Context, version: String) {
+    fun ensureChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < 26) return
         try {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
                 as NotificationManager
-            if (Build.VERSION.SDK_INT >= 26) {
-                nm.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_ID, "Updates",
-                        NotificationManager.IMPORTANCE_DEFAULT
-                    ).apply {
-                        description = "HalkaBoard update notifications"
-                    }
-                )
-            }
-            val intent = Intent(context, UpdateActivity::class.java)
-                .putExtra(UpdateActivity.EXTRA_VERSION, version)
-                .addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                )
-            val pending = PendingIntent.getActivity(
-                context, NOTIFICATION_ID, intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or
-                    PendingIntent.FLAG_IMMUTABLE
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID, "Updates",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply { description = "HalkaBoard update notifications" }
             )
-            val builder = if (Build.VERSION.SDK_INT >= 26) {
-                Notification.Builder(context, CHANNEL_ID)
-            } else {
-                @Suppress("DEPRECATION") Notification.Builder(context)
-            }
-            val notification = builder
-                .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle("HalkaBoard $version is available")
-                .setContentText("Tap to download and update")
-                .setContentIntent(pending)
-                .setAutoCancel(true)
-                .build()
-            nm.notify(NOTIFICATION_ID, notification)
-        } catch (_: Exception) {
-            // Notifications off / permission missing: stay silent.
+        } catch (_: Exception) { /* notifications unavailable */ }
+    }
+
+    fun builder(context: Context): Notification.Builder {
+        ensureChannel(context)
+        return if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(context, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION") Notification.Builder(context)
         }
     }
 
-    /** Once-a-day inexact alarm (never wakes the phone). */
+    /** Broadcast PendingIntent that starts the download service. */
+    fun downloadPendingIntent(
+        context: Context, version: String
+    ): PendingIntent {
+        val intent = Intent(context, UpdateReceiver::class.java)
+            .setAction(ACTION_DOWNLOAD)
+            .putExtra(EXTRA_VERSION, version)
+        return PendingIntent.getBroadcast(
+            context, NOTIFICATION_ID, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or
+                PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    fun notifyUpdate(context: Context, version: String) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            val notification = builder(context)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("HalkaBoard $version is available")
+                .setContentText("Tap to download and update")
+                .setContentIntent(downloadPendingIntent(context, version))
+                .setAutoCancel(false)
+                .build()
+            nm.notify(NOTIFICATION_ID, notification)
+        } catch (_: Exception) { /* permission missing: stay silent */ }
+    }
+
+    /** Simple English status notification on the same ID. */
+    fun notifyStatus(
+        context: Context,
+        title: String,
+        text: String,
+        retryVersion: String? = null,
+        autoCancel: Boolean = true
+    ) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            val b = builder(context)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(autoCancel)
+                .setOnlyAlertOnce(true)
+            if (retryVersion != null) {
+                b.setContentIntent(
+                    downloadPendingIntent(context, retryVersion)
+                )
+            }
+            nm.notify(NOTIFICATION_ID, b.build())
+        } catch (_: Exception) { /* stay silent */ }
+    }
+
     fun scheduleDaily(context: Context) {
         try {
             val app = context.applicationContext
@@ -227,7 +255,7 @@ object UpdateCheck {
                 AlarmManager.INTERVAL_DAY,
                 pending
             )
-        } catch (_: Exception) { /* alarm unavailable: app-open check remains */ }
+        } catch (_: Exception) { /* app-open check remains */ }
     }
 
     private fun dailyPendingIntent(context: Context): PendingIntent {
@@ -239,7 +267,6 @@ object UpdateCheck {
         )
     }
 
-    /** Ask for notification permission once (Android 13+). */
     fun maybeRequestNotificationPermission(activity: Activity) {
         if (Build.VERSION.SDK_INT < 33) return
         if (!KbSettings.load(activity).updateCheckOn) return
@@ -255,156 +282,293 @@ object UpdateCheck {
             )
         } catch (_: Exception) { /* permission UI unavailable */ }
     }
-}
 
-/** Daily alarm + boot: re-arm the alarm and run the throttled check. */
-class UpdateReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent?) {
-        UpdateCheck.scheduleDaily(context)
-        UpdateCheck.maybeCheck(context)
+    /** Start the background download (no app UI). */
+    fun startDownload(context: Context, version: String) {
+        val intent = Intent(context, UpdateDownloadService::class.java)
+            .putExtra(EXTRA_VERSION, version)
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (_: Exception) {
+            notifyStatus(
+                context,
+                "Update could not start",
+                "Tap to try again",
+                retryVersion = version,
+                autoCancel = false
+            )
+        }
     }
 }
 
 /**
- * Tap target of the update notification: downloads the release APK,
- * verifies it (size, ZIP magic, package name, newer version) and
- * hands it to the system installer. A broken or wrong file never
- * reaches the installer. All messages are in English.
+ * Daily alarm, boot, package-replaced, notification-tap download
+ * start, and PackageInstaller status callbacks.
  */
-class UpdateActivity : Activity() {
-
-    companion object {
-        const val EXTRA_VERSION = "version"
-        private const val ACTION_STATUS = "com.nakib.halkaboard.INSTALL_STATUS"
-        private const val MIN_APK_BYTES = 50_000L
-        private const val MAX_APK_BYTES = 20_000_000L
+class UpdateReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        when (intent?.action) {
+            UpdateCheck.ACTION_DOWNLOAD -> {
+                val version =
+                    intent.getStringExtra(UpdateCheck.EXTRA_VERSION) ?: return
+                UpdateCheck.startDownload(context, version)
+            }
+            UpdateCheck.ACTION_INSTALL_STATUS ->
+                handleInstallStatus(context, intent)
+            Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                // Update installed: clear progress, re-arm checks.
+                try {
+                    val nm = context.getSystemService(
+                        Context.NOTIFICATION_SERVICE
+                    ) as NotificationManager
+                    nm.cancel(UpdateCheck.NOTIFICATION_ID)
+                } catch (_: Exception) {}
+                UpdateCheck.scheduleDaily(context)
+            }
+            else -> {
+                UpdateCheck.scheduleDaily(context)
+                UpdateCheck.maybeCheck(context)
+            }
+        }
     }
 
-    private lateinit var status: TextView
-    private lateinit var progress: ProgressBar
-    private var version: String = ""
-    private var started = false
-    private var awaitingInstallPermission = false
+    private fun handleInstallStatus(context: Context, intent: Intent) {
+        val version =
+            intent.getStringExtra(UpdateCheck.EXTRA_VERSION) ?: ""
+        val code = intent.getIntExtra(
+            PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE
+        )
+        when (code) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION")
+                val confirm = intent.getParcelableExtra<Intent>(
+                    Intent.EXTRA_INTENT
+                ) ?: return
+                // Directly open the system installer. If Android
+                // blocks this background launch (trampoline/BAL),
+                // fall back to a tap-to-install notification whose
+                // content intent goes straight to the installer.
+                try {
+                    confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(confirm)
+                    UpdateCheck.notifyStatus(
+                        context,
+                        "HalkaBoard $version downloaded",
+                        "Confirm the update to finish",
+                        autoCancel = false
+                    )
+                } catch (_: Exception) {
+                    try {
+                        val nm = context.getSystemService(
+                            Context.NOTIFICATION_SERVICE
+                        ) as NotificationManager
+                        val pending = PendingIntent.getActivity(
+                            context, UpdateCheck.NOTIFICATION_ID + 2,
+                            confirm,
+                            PendingIntent.FLAG_UPDATE_CURRENT or
+                                PendingIntent.FLAG_IMMUTABLE
+                        )
+                        val notification = UpdateCheck.builder(context)
+                            .setSmallIcon(R.drawable.ic_notification)
+                            .setContentTitle(
+                                "HalkaBoard $version downloaded"
+                            )
+                            .setContentText("Tap to install")
+                            .setContentIntent(pending)
+                            .setAutoCancel(true)
+                            .build()
+                        nm.notify(UpdateCheck.NOTIFICATION_ID, notification)
+                    } catch (_: Exception) { /* stay silent */ }
+                }
+            }
+            PackageInstaller.STATUS_SUCCESS -> {
+                UpdateCheck.notifyStatus(
+                    context, "HalkaBoard updated",
+                    "Version $version is installed"
+                )
+            }
+            else -> {
+                // Cancelled or failed: tap retries (verified APK is
+                // reused, so no re-download in the common case).
+                if (version.isNotEmpty()) {
+                    UpdateCheck.notifyStatus(
+                        context,
+                        "Update was not installed",
+                        "Tap to try again",
+                        retryVersion = version,
+                        autoCancel = false
+                    )
+                }
+            }
+        }
+    }
+}
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        version = intent?.getStringExtra(EXTRA_VERSION) ?: ""
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(32, 32, 32, 32)
-            setBackgroundColor(0xFF000000.toInt())
-        }
-        status = TextView(this).apply {
-            textSize = 16f
-            setTextColor(0xFFF4F5F7.toInt())
-            gravity = Gravity.CENTER
-        }
-        progress = ProgressBar(
-            this, null, android.R.attr.progressBarStyleHorizontal
-        ).apply {
-            max = 100
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 24 }
-        }
-        root.addView(status)
-        root.addView(progress)
-        setContentView(root)
+/**
+ * Background download with progress in the update notification.
+ * The app UI never opens. One download at a time; a second tap
+ * while downloading is ignored. Partial files are never installed.
+ */
+class UpdateDownloadService : Service() {
 
-        if (intent?.action == ACTION_STATUS) {
-            handleInstallStatus(intent)
-            return
-        }
+    companion object {
+        private const val MIN_APK_BYTES = 50_000L
+        private const val MAX_APK_BYTES = 20_000_000L
+        @Volatile private var downloading = false
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(
+        intent: Intent?, flags: Int, startId: Int
+    ): Int {
+        val version =
+            intent?.getStringExtra(UpdateCheck.EXTRA_VERSION) ?: ""
+        // Must call startForeground promptly after
+        // startForegroundService, even on early-exit paths.
+        startForegroundCompat(progressNotification(version, -1))
+        if (downloading) return START_NOT_STICKY
         if (UpdateCheck.parseVersion(version) == null ||
             !UpdateCheck.isNewer(version, UpdateCheck.currentVersion(this))
         ) {
-            status.text = "You're up to date"
-            progress.visibility = android.view.View.GONE
-            return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            UpdateCheck.notifyStatus(
+                this, "You're up to date",
+                "HalkaBoard ${UpdateCheck.currentVersion(this)} is installed"
+            )
+            stopSelf()
+            return START_NOT_STICKY
         }
-        ensureInstallPermissionThenStart()
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (intent.action == ACTION_STATUS) handleInstallStatus(intent)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        if (awaitingInstallPermission) {
-            awaitingInstallPermission = false
-            ensureInstallPermissionThenStart()
-        }
-    }
-
-    private fun ensureInstallPermissionThenStart() {
-        if (started) return
         if (Build.VERSION.SDK_INT >= 26 &&
             !packageManager.canRequestPackageInstalls()
         ) {
-            status.text = "Allow HalkaBoard to install updates"
-            progress.visibility = android.view.View.GONE
-            AlertDialog.Builder(this)
-                .setTitle("Install permission needed")
-                .setMessage(
-                    "To update itself, HalkaBoard needs permission " +
-                        "to install apps. You can turn this off again " +
-                        "in Settings."
+            // First-time permission needs a settings screen; offer it
+            // from the notification instead of opening the app.
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE)
+                    as NotificationManager
+                val act = Intent(this, UpdateActivity::class.java)
+                    .putExtra(UpdateCheck.EXTRA_VERSION, version)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val pending = PendingIntent.getActivity(
+                    this, UpdateCheck.NOTIFICATION_ID + 3, act,
+                    PendingIntent.FLAG_UPDATE_CURRENT or
+                        PendingIntent.FLAG_IMMUTABLE
                 )
-                .setNegativeButton("Cancel") { _, _ -> finish() }
-                .setPositiveButton("Open Settings") { _, _ ->
-                    awaitingInstallPermission = true
-                    try {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:$packageName")
-                            )
+                nm.notify(
+                    UpdateCheck.NOTIFICATION_ID,
+                    UpdateCheck.builder(this)
+                        .setSmallIcon(R.drawable.ic_notification)
+                        .setContentTitle("Install permission needed")
+                        .setContentText("Tap to allow HalkaBoard updates")
+                        .setContentIntent(pending)
+                        .setAutoCancel(false)
+                        .build()
+                )
+            } catch (_: Exception) { /* stay silent */ }
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        downloading = true
+        Thread {
+            try {
+                val file = downloadAndVerify(version)
+                if (file == null) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    UpdateCheck.notifyStatus(
+                        this,
+                        "Download failed",
+                        "Check your connection. Tap to try again",
+                        retryVersion = version,
+                        autoCancel = false
+                    )
+                } else {
+                    showProgress(version, 100, "Opening installer…")
+                    val ok = install(file, version)
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    if (!ok) {
+                        UpdateCheck.notifyStatus(
+                            this,
+                            "Update failed",
+                            "Could not start the installer. Tap to try again",
+                            retryVersion = version,
+                            autoCancel = false
                         )
-                    } catch (_: Exception) {
-                        toast("Could not open Settings")
-                        finish()
                     }
                 }
-                .setOnCancelListener { finish() }
-                .show()
-            return
-        }
-        started = true
-        downloadAndInstall()
-    }
-
-    private fun downloadAndInstall() {
-        status.text = "Downloading HalkaBoard $version…"
-        progress.visibility = android.view.View.VISIBLE
-        Thread {
-            val file = try {
-                downloadApk()
-            } catch (_: Exception) {
-                null
-            }
-            runOnUiThread {
-                if (file == null) {
-                    status.text = "Download failed. Check your " +
-                        "connection and try again."
-                    progress.visibility = android.view.View.GONE
-                    toast("Download failed")
-                } else {
-                    status.text = "Download complete. Opening installer…"
-                    install(file)
-                }
+            } finally {
+                downloading = false
+                stopSelf()
             }
         }.apply { isDaemon = true; name = "halka-update-download" }.start()
+        return START_NOT_STICKY
     }
 
-    /** Returns the verified APK file, or null (partial file deleted). */
-    private fun downloadApk(): File? {
+    override fun onDestroy() {
+        downloading = false
+        super.onDestroy()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(
+                    UpdateCheck.NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(UpdateCheck.NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            try {
+                startForeground(UpdateCheck.NOTIFICATION_ID, notification)
+            } catch (_: Exception) { /* download still proceeds */ }
+        }
+    }
+
+    private fun progressNotification(
+        version: String, pct: Int, label: String? = null
+    ): Notification {
+        val text = label ?: if (pct >= 0) {
+            "Downloading… $pct%"
+        } else {
+            "Downloading…"
+        }
+        return UpdateCheck.builder(this)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Downloading HalkaBoard $version")
+            .setContentText(text)
+            .setProgress(100, pct.coerceAtLeast(0), pct < 0)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private fun showProgress(version: String, pct: Int, label: String? = null) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager
+            nm.notify(
+                UpdateCheck.NOTIFICATION_ID,
+                progressNotification(version, pct, label)
+            )
+        } catch (_: Exception) { /* progress is best-effort */ }
+    }
+
+    /** Verified APK file, or null. Reuses an already-verified file. */
+    private fun downloadAndVerify(version: String): File? {
         val dir = File(cacheDir, "updates").apply { mkdirs() }
         val target = File(dir, "HalkaBoard-$version.apk")
+        if (target.exists() && verify(target, version)) {
+            showProgress(version, 100)
+            return target
+        }
+        target.delete()
         val partial = File(dir, "HalkaBoard-$version.apk.part")
         partial.delete()
         var conn: HttpURLConnection? = null
@@ -419,6 +583,8 @@ class UpdateActivity : Activity() {
             val expected = conn.contentLengthLong
             if (expected > MAX_APK_BYTES) return null
             var total = 0L
+            var lastPct = -1
+            var lastAt = 0L
             conn.inputStream.use { input ->
                 partial.outputStream().use { out ->
                     val buf = ByteArray(32 * 1024)
@@ -430,30 +596,21 @@ class UpdateActivity : Activity() {
                         out.write(buf, 0, n)
                         if (expected > 0) {
                             val pct = (total * 100 / expected).toInt()
-                            runOnUiThread { progress.progress = pct }
+                            val now = System.currentTimeMillis()
+                            if (pct != lastPct && now - lastAt >= 300) {
+                                lastPct = pct
+                                lastAt = now
+                                showProgress(version, pct)
+                            }
                         }
                     }
                 }
             }
             if (total < MIN_APK_BYTES) return null
             if (expected > 0 && total != expected) return null
-            // ZIP magic + package/version verification before install.
-            FileInputStream(partial).use { fis ->
-                if (fis.read() != 'P'.code || fis.read() != 'K'.code) {
-                    return null
-                }
-            }
-            @Suppress("DEPRECATION")
-            val info = packageManager.getPackageArchiveInfo(
-                partial.absolutePath, 0
-            ) ?: return null
-            if (info.packageName != packageName) return null
-            if (!UpdateCheck.isNewer(
-                    info.versionName, UpdateCheck.currentVersion(this)
-                )
-            ) return null
-            target.delete()
+            if (!verify(partial, version)) return null
             if (!partial.renameTo(target)) return null
+            showProgress(version, 100)
             return target
         } catch (_: Exception) {
             return null
@@ -463,8 +620,32 @@ class UpdateActivity : Activity() {
         }
     }
 
-    private fun install(file: File) {
-        try {
+    private fun verify(file: File, version: String): Boolean {
+        return try {
+            if (file.length() < MIN_APK_BYTES ||
+                file.length() > MAX_APK_BYTES
+            ) return false
+            FileInputStream(file).use { fis ->
+                if (fis.read() != 'P'.code || fis.read() != 'K'.code) {
+                    return false
+                }
+            }
+            @Suppress("DEPRECATION")
+            val info = packageManager.getPackageArchiveInfo(
+                file.absolutePath, 0
+            ) ?: return false
+            info.packageName == packageName &&
+                info.versionName == version &&
+                UpdateCheck.isNewer(
+                    info.versionName, UpdateCheck.currentVersion(this)
+                )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun install(file: File, version: String): Boolean {
+        return try {
             val installer = packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(
                 PackageInstaller.SessionParams.MODE_FULL_INSTALL
@@ -475,59 +656,83 @@ class UpdateActivity : Activity() {
                     FileInputStream(file).use { it.copyTo(out) }
                     session.fsync(out)
                 }
-                val statusIntent = Intent(this, UpdateActivity::class.java)
-                    .setAction(ACTION_STATUS)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                val pending = PendingIntent.getActivity(
+                val statusIntent = Intent(this, UpdateReceiver::class.java)
+                    .setAction(UpdateCheck.ACTION_INSTALL_STATUS)
+                    .putExtra(UpdateCheck.EXTRA_VERSION, version)
+                val pending = PendingIntent.getBroadcast(
                     this, sessionId, statusIntent,
                     PendingIntent.FLAG_UPDATE_CURRENT or
                         PendingIntent.FLAG_MUTABLE
                 )
                 session.commit(pending.intentSender)
             }
+            true
         } catch (_: Exception) {
-            status.text = "Could not start the installer."
-            progress.visibility = android.view.View.GONE
-            toast("Update failed")
+            false
         }
     }
+}
 
-    private fun handleInstallStatus(intent: Intent) {
-        val code = intent.getIntExtra(
-            PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE
-        )
-        when (code) {
-            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                @Suppress("DEPRECATION")
-                val confirm = intent.getParcelableExtra<Intent>(
-                    Intent.EXTRA_INTENT
+/**
+ * Invisible trampoline used only when a screen is unavoidable:
+ * first-time install-permission settings. After permission is
+ * granted it starts the background download and finishes — no
+ * download UI, no popup.
+ */
+class UpdateActivity : Activity() {
+
+    private var version: String = ""
+    private var awaitingPermission = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        version = intent?.getStringExtra(UpdateCheck.EXTRA_VERSION) ?: ""
+        if (Build.VERSION.SDK_INT >= 26 &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            AlertDialog.Builder(this)
+                .setTitle("Install permission needed")
+                .setMessage(
+                    "To update itself, HalkaBoard needs permission " +
+                        "to install apps. You can turn this off again " +
+                        "in Settings."
                 )
-                if (confirm != null) {
-                    status.text = "Confirm the update to finish"
-                    progress.visibility = android.view.View.GONE
+                .setNegativeButton("Cancel") { _, _ -> finish() }
+                .setPositiveButton("Open Settings") { _, _ ->
+                    awaitingPermission = true
                     try {
-                        startActivity(confirm)
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
                     } catch (_: Exception) {
-                        status.text = "Could not open the installer."
-                        toast("Update failed")
+                        Toast.makeText(
+                            this, "Could not open Settings",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        finish()
                     }
                 }
-            }
-            PackageInstaller.STATUS_SUCCESS -> {
-                status.text = "Update installed"
-                progress.visibility = android.view.View.GONE
-                toast("HalkaBoard updated")
-                finish()
-            }
-            else -> {
-                status.text = "Update was not installed."
-                progress.visibility = android.view.View.GONE
-                toast("Update cancelled")
-            }
+                .setOnCancelListener { finish() }
+                .show()
+        } else {
+            UpdateCheck.startDownload(this, version)
+            finish()
         }
     }
 
-    private fun toast(message: String) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    override fun onResume() {
+        super.onResume()
+        if (awaitingPermission) {
+            awaitingPermission = false
+            if (Build.VERSION.SDK_INT < 26 ||
+                packageManager.canRequestPackageInstalls()
+            ) {
+                UpdateCheck.startDownload(this, version)
+            }
+            finish()
+        }
     }
 }

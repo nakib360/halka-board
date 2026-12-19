@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.2.1</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
+  <strong>Version 1.2.2</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
 </p>
 
 ## Why HalkaBoard?
@@ -76,13 +76,13 @@ and leak-free so it always opens and never grows in the background:
   icons
 - **Update check** — once a day the app asks GitHub whether a newer
   Release exists; if so, an English notification offers the update
-  (tap → download → system installer). Release APK assets must be
+  (tap → progress in the notification itself, app never opens → system installer). Release APK assets must be
   named `HalkaBoard-<version>.apk` under tag `v<version>`. The
   keyboard itself never touches the network
 
 ## Install
 
-1. Download `HalkaBoard-1.2.1.apk` from the
+1. Download `HalkaBoard-1.2.2.apk` from the
    [Releases](https://github.com/nakib360/halka-board/releases) page.
 2. Install it (allow "install from unknown sources" if asked).
    Google Play Protect may show a scan prompt for sideloaded keyboards —
@@ -95,7 +95,7 @@ and leak-free so it always opens and never grows in the background:
    slide in Settings → Layout: fast slide switches language,
    hold-then-slide moves the cursor.
 
-> Note: the 1.2.1 APK is arm64-only (64-bit phones). It will not install
+> Note: the 1.2.2 APK is arm64-only (64-bit phones). It will not install
 > on 32-bit-only devices.
 
 ## Architecture

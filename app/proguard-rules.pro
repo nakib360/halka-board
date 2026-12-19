@@ -10,6 +10,7 @@
 -keep class com.nakib.halkaboard.VoiceInputActivity { *; }
 -keep class com.nakib.halkaboard.UpdateActivity { *; }
 -keep class com.nakib.halkaboard.UpdateReceiver { *; }
+-keep class com.nakib.halkaboard.UpdateDownloadService { *; }
 -keep class com.nakib.halkaboard.HalkaImeService { *; }
 
 # JNI bridge: the Rust core exports
