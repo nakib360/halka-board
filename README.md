@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <strong>Version 1.0.0</strong> · APK ~337 KB · Android 10+ (minSdk 29) · arm64
+  <strong>Version 1.1.0</strong> · APK ~341 KB · Android 10+ (minSdk 29) · arm64
 </p>
 
 ## Why HalkaBoard?
@@ -19,7 +19,7 @@ On low-RAM phones (e.g. Realme C11, 2 GB), mainstream keyboards are often
 killed by the system and fail to open. HalkaBoard is designed to stay tiny
 and leak-free so it always opens and never grows in the background:
 
-- **~337 KB APK** — R8-minified, single arm64 native library
+- **~341 KB APK** — R8-minified, single arm64 native library
 - **Rust core** — transliteration and suggestions run in a small native
   library with near-zero per-keypress allocation
 - **One Canvas-drawn view** — no Compose, no WebView, no AndroidX
@@ -57,14 +57,25 @@ and leak-free so it always opens and never grows in the background:
   with live preview, all inside the app
 - **English / বাংলা app toggle** — the settings app itself switches
   language; your choice is remembered
-- Spacebar-swipe cursor movement, double-space দাঁড়ি/period,
-  auto-capitalization, adaptive Enter key (Search/Go/Send/Done/Next)
+- **Two ways to switch English ⇄ অভ্র** (Settings → Layout):
+  the EN/BN button (default; spacebar swipe moves the cursor), or
+  Ridmik-style **spacebar slide** — slide left/right on the
+  spacebar to switch language, no EN/BN key and a wider spacebar
+  (spacebar slide then switches language instead of moving the
+  cursor)
+- **Hold C to copy** the selected text, **hold V to paste** —
+  a Copy/Paste popup confirms the hold; both are blocked in
+  password/sensitive fields, and copied text enters clipboard
+  history only if that opt-in is on
+- Spacebar-swipe cursor movement (EN/BN-button mode),
+  double-space দাঁড়ি/period, auto-capitalization, adaptive Enter
+  key (Search/Go/Send/Done/Next)
 - Minimal thin-line vector icons (Lucide paths) — no emoji glyphs as UI
   icons
 
 ## Install
 
-1. Download `HalkaBoard-1.0.0.apk` from the
+1. Download `HalkaBoard-1.1.0.apk` from the
    [Releases](https://github.com/nakib360/halka-board/releases) page.
 2. Install it (allow "install from unknown sources" if asked).
    Google Play Protect may show a scan prompt for sideloaded keyboards —
@@ -72,10 +83,11 @@ and leak-free so it always opens and never grows in the background:
    install to finish.
 3. Open HalkaBoard, enable it as a keyboard, then select it as the
    current keyboard.
-4. Type anywhere. The EN/BN key toggles English ⇄ অভ্র (Avro); the
-   spacebar shows the active mode.
+4. Type anywhere. The EN/BN key toggles English ⇄ অভ্র (Avro) and
+   the spacebar shows the active mode — or switch to spacebar
+   slide in Settings → Layout and slide on the spacebar instead.
 
-> Note: the 1.0.0 APK is arm64-only (64-bit phones). It will not install
+> Note: the 1.1.0 APK is arm64-only (64-bit phones). It will not install
 > on 32-bit-only devices.
 
 ## Architecture

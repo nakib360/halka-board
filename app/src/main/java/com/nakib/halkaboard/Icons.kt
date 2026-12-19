@@ -27,7 +27,7 @@ import kotlin.math.sqrt
 enum class KbIcon {
     EMOJI, SHIFT, BACKSPACE, ENTER, SEARCH, SEND, DONE, NEXT, PREV, GLOBE,
     RECENT, PERSON, PAW, FOOD, FLIGHT, SPORTS, OBJECTS, SYMBOLS, FLAG,
-    CLIPBOARD, SETTINGS, THEME, MIC, HASH, TRASH, CLOSE
+    CLIPBOARD, SETTINGS, THEME, MIC, HASH, TRASH, CLOSE, COPY
 }
 
 object Icons {
@@ -69,6 +69,7 @@ object Icons {
         KbIcon.HASH to arrayOf("p:M4 9h16", "p:M4 15h16", "p:M10 3 8 21", "p:M16 3l-2 18"), // lucide:hash
         KbIcon.TRASH to arrayOf("p:M3 6h18", "p:M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", "p:M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "p:M10 11v6", "p:M14 11v6"), // lucide:trash-2
         KbIcon.CLOSE to arrayOf("p:M18 6 6 18", "p:m6 6 12 12"), // lucide:x
+        KbIcon.COPY to arrayOf("p:M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z", "p:M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"), // lucide:copy (rect x8 y8 w14 h14 rx2 as path)
     )
 
     private val paths: Map<KbIcon, Path> by lazy {

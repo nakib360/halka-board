@@ -44,6 +44,16 @@ interface KeyListener {
     fun onClipboardPaste(text: String) {}
     fun onClipboardDelete(text: String) {}
     fun onClipboardClear() {}
+    /** Hold C: copy the current selection. Hold V: paste clipboard. */
+    fun onCopySelection() {}
+    fun onPasteClipboard() {}
+    /**
+     * Alternate chosen from the hold-C/V popup (ç / / :). The base
+     * letter was deferred and never committed, so this inserts the
+     * alternate directly (committing any composing word first) —
+     * unlike [onAlternate], which replaces a committed base letter.
+     */
+    fun onHoldAlternate(text: String) { onText(text) }
     /**
      * Spacebar swipe: move cursor [steps] chars (negative = left).
      * [removeSpace] is true on the first step of a swipe, when the
@@ -166,6 +176,25 @@ class KeyboardView(context: Context) : View(context) {
     private var spaceDeferred = false
     private var spaceRemoved = false
     private var spaceConsistent = true
+    // Space-slide language switching (settings.langSwitchSlide):
+    // the space is deferred like pad space, so a slide can switch
+    // language without inserting-then-removing a space (safe in
+    // password/numeric fields too). spaceSlid = threshold crossed,
+    // language already switched exactly once for this gesture;
+    // spaceFlushed = another key landed first, so the deferred
+    // space was committed early (typing order preserved) and this
+    // gesture can no longer slide.
+    private var spaceSlid = false
+    private var spaceFlushed = false
+    // Hold-C copy / hold-V paste: c/v do NOT fire on touch-down.
+    // Firing would replace the very selection the user wants to
+    // copy (and insert a stray v before a paste). The letter is
+    // deferred instead: tap (release before the hold popup)
+    // inserts it, hold shows the Copy/Paste popup, and another
+    // key landing first flushes it early so fast typing keeps
+    // its order — same model as deferred space above.
+    private var pendingPointerId = -1
+    private var pendingText: String? = null
     private val spaceOutcome = CursorMoveOutcome()
     private var inDraw = false
     // effective row height for the current mode (symbols stretch to
@@ -467,6 +496,60 @@ class KeyboardView(context: Context) : View(context) {
         spaceTargetSteps = 0; spaceNetSteps = 0
         spaceSwiped = false; spaceDeferred = false
         spaceRemoved = false; spaceConsistent = true
+        spaceSlid = false; spaceFlushed = false
+    }
+
+    /**
+     * Another pointer landed while a deferred space (pad, or
+     * space-slide mode) is still held: commit that space NOW so
+     * fast two-thumb typing keeps its order (space, then the new
+     * key), and retire the gesture's slide/cursor-swipe — the
+     * space is in the text, so sliding must not switch language
+     * after the next word has started. A gesture that already
+     * slid/swiped owes no space and is left alone.
+     */
+    private fun flushDeferredSpace() {
+        if (spacePointerId < 0 || !spaceDeferred || spaceSlid ||
+            spaceSwiped || spaceFlushed) return
+        spaceFlushed = true
+        listener?.onSpace()
+    }
+
+    /** Forget the deferred c/v letter without inserting it. */
+    private fun clearPendingLetter() {
+        pendingPointerId = -1
+        pendingText = null
+    }
+
+    /** Insert the deferred c/v letter (tap, or flushed early). */
+    private fun insertPendingLetter() {
+        val text = pendingText ?: run { clearPendingLetter(); return }
+        clearPendingLetter() // before listener call: no re-entry
+        // One-shot shift is consumed by the letter it capitalised,
+        // exactly as fireKey does for keys that fire on touch-down.
+        if (shiftState == 1 && text.length == 1 && text[0].isUpperCase()) {
+            shiftState = 0; invalidate()
+        }
+        listener?.onText(text)
+    }
+
+    /**
+     * Another pointer landed while c/v is held: insert the letter
+     * now (typing order) and cancel its hold popup, so no Copy/
+     * Paste can fire after typing has moved on. If the hold popup
+     * is already showing, copy/paste intent is clear — drop the
+     * letter instead of inserting it into the selection.
+     */
+    private fun flushPendingLetter() {
+        if (pendingPointerId < 0) return
+        val popupShowing = altPopup.isNotEmpty() &&
+            altPointerId == pendingPointerId
+        if (altPointerId == pendingPointerId) {
+            longPressRunnable?.let { handler.removeCallbacks(it) }
+            longPressRunnable = null
+            altPointerId = -1
+        }
+        if (popupShowing) clearPendingLetter() else insertPendingLetter()
     }
 
     /**
@@ -522,6 +605,7 @@ class KeyboardView(context: Context) : View(context) {
         clipLongPress?.let { handler.removeCallbacks(it) }
         clipLongPress = null
         altPopup = emptyList(); altSelected = -1; altPointerId = -1
+        clearPendingLetter() // cancelled hold: no letter, no copy/paste
         tonePopup = emptyList(); toneSelected = -1
         previewText = null; previewPointerId = -1
         pointerKeys.clear(); pressedKeys.clear()
@@ -692,7 +776,10 @@ class KeyboardView(context: Context) : View(context) {
             "j" to listOf("+"), "k" to listOf("("),
             "l" to listOf("ł", ")"),
             "z" to listOf("ź", "ż", "!"), "x" to listOf("?"),
-            "c" to listOf("ç", "/"), "v" to listOf(":"),
+            // Hold C = copy selection, hold V = paste (first popup
+            // cell, pre-selected); the old alternates stay reachable
+            // by sliding to them in the same popup.
+            "c" to listOf("COPY", "ç", "/"), "v" to listOf("PASTE", ":"),
             "b" to listOf(";"), "n" to listOf("ñ", "'"),
             "m" to listOf("\"")
         )
@@ -725,6 +812,16 @@ class KeyboardView(context: Context) : View(context) {
             Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
             Key("", "ENTER", 1.6f)
         )
+        // Space-slide mode: no EN/BN button; its 1.1 weight goes to
+        // the spacebar (4.6 -> 5.7), everything else identical.
+        fun bottomRowSlide(symLabel: String, symAction: String): List<Key> = listOf(
+            Key(symLabel, symAction, 1.5f),
+            Key("", "EMOJI", 1f),
+            Key(",", ",", 0.9f),
+            Key("English", "SPACE", 5.7f),
+            Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+            Key("", "ENTER", 1.6f)
+        )
         val ALPHA_ROWS: List<List<Key>> = listOf(
             letters("qwertyuiop"),
             letters("asdfghjkl"),
@@ -732,6 +829,14 @@ class KeyboardView(context: Context) : View(context) {
             bottomRow("?123", "SYM")
         )
         val ALPHA_ROWS_NUM: List<List<Key>> = listOf(NUMBER_ROW) + ALPHA_ROWS
+        val ALPHA_ROWS_SLIDE: List<List<Key>> = listOf(
+            letters("qwertyuiop"),
+            letters("asdfghjkl"),
+            listOf(Key("", "SHIFT", 1.5f)) + letters("zxcvbnm") + listOf(Key("", "DEL", 1.5f)),
+            bottomRowSlide("?123", "SYM")
+        )
+        val ALPHA_ROWS_NUM_SLIDE: List<List<Key>> =
+            listOf(NUMBER_ROW) + ALPHA_ROWS_SLIDE
         val SYM_ROWS: List<List<Key>> = listOf(
             keys(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")),
             keys(listOf("@", "#", "৳", "%", "&", "-", "+", "(", ")", "/")),
@@ -740,6 +845,14 @@ class KeyboardView(context: Context) : View(context) {
                 listOf(Key("", "DEL", 1.5f)),
             bottomRow("ABC", "ABC")
         )
+        val SYM_ROWS_SLIDE: List<List<Key>> = listOf(
+            keys(listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")),
+            keys(listOf("@", "#", "৳", "%", "&", "-", "+", "(", ")", "/")),
+            listOf(Key("=\\<", "SYM2", 1.5f)) +
+                keys(listOf("*", "\"", "'", ":", ";", "!", "?")) +
+                listOf(Key("", "DEL", 1.5f)),
+            bottomRowSlide("ABC", "ABC")
+        )
         val SYM2_ROWS: List<List<Key>> = listOf(
             keys(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ")),
             keys(listOf("£", "¥", "€", "¢", "^", "°", "=", "{", "}", "\\")),
@@ -747,6 +860,14 @@ class KeyboardView(context: Context) : View(context) {
                 keys(listOf("[", "]", "<", ">", "_", "©", "®")) +
                 listOf(Key("", "DEL", 1.5f)),
             bottomRow("ABC", "ABC")
+        )
+        val SYM2_ROWS_SLIDE: List<List<Key>> = listOf(
+            keys(listOf("~", "`", "|", "•", "√", "π", "÷", "×", "§", "Δ")),
+            keys(listOf("£", "¥", "€", "¢", "^", "°", "=", "{", "}", "\\")),
+            listOf(Key("?123", "SYM", 1.5f)) +
+                keys(listOf("[", "]", "<", ">", "_", "©", "®")) +
+                listOf(Key("", "DEL", 1.5f)),
+            bottomRowSlide("ABC", "ABC")
         )
         // Calculator-style number pad (Ridmik-like): operators on the
         // left, big digit grid, % / digit-script toggle / DEL / ENTER
@@ -780,13 +901,36 @@ class KeyboardView(context: Context) : View(context) {
                 Key("", "ENTER", 1.6f)
             )
         )
+        val EMOJI_BOTTOM_SLIDE: List<List<Key>> = listOf(
+            listOf(
+                Key("ABC", "ABC", 1.6f),
+                Key(",", ",", 0.9f),
+                Key("English", "SPACE", 5.7f),
+                Key(".", ".", 0.9f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+                Key("", "DEL", 1.5f),
+                Key("", "ENTER", 1.6f)
+            )
+        )
     }
 
     private fun currentRows(): List<List<Key>> = when (mode) {
-        KbMode.ALPHA -> if (settings.numberRowOn) ALPHA_ROWS_NUM else ALPHA_ROWS
-        KbMode.SYMBOLS -> if (symbolPage2) SYM2_ROWS else SYM_ROWS
+        KbMode.ALPHA -> when {
+            settings.langSwitchSlide && settings.numberRowOn -> ALPHA_ROWS_NUM_SLIDE
+            settings.langSwitchSlide -> ALPHA_ROWS_SLIDE
+            settings.numberRowOn -> ALPHA_ROWS_NUM
+            else -> ALPHA_ROWS
+        }
+        KbMode.SYMBOLS -> when {
+            symbolPage2 && settings.langSwitchSlide -> SYM2_ROWS_SLIDE
+            symbolPage2 -> SYM2_ROWS
+            settings.langSwitchSlide -> SYM_ROWS_SLIDE
+            else -> SYM_ROWS
+        }
+        // The pad has no EN/BN button in either system (its 123/১২৩
+        // key toggles digit script only), so it is unchanged.
         KbMode.NUMPAD -> NUMPAD_ALL_ROWS
-        KbMode.EMOJI, KbMode.CLIPBOARD -> EMOJI_BOTTOM
+        KbMode.EMOJI, KbMode.CLIPBOARD ->
+            if (settings.langSwitchSlide) EMOJI_BOTTOM_SLIDE else EMOJI_BOTTOM
     }
 
     private fun layoutKeys() {
@@ -922,7 +1066,20 @@ class KeyboardView(context: Context) : View(context) {
                     if (idx == altSelected) popupSelPaint else popupPaint)
                 textPaint.color = theme.text
                 val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
-                canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
+                if (p.key.action == "COPY" || p.key.action == "PASTE") {
+                    // Hold-C/V cell: thin Lucide icon + word, never
+                    // an emoji glyph.
+                    val copy = p.key.action == "COPY"
+                    Icons.draw(canvas,
+                        if (copy) KbIcon.COPY else KbIcon.CLIPBOARD,
+                        p.rect.left + 20f * density, p.rect.centerY(),
+                        20f * density, fadeColor(theme.text))
+                    smallTextPaint.color = theme.text
+                    canvas.drawText(if (copy) "Copy" else "Paste",
+                        p.rect.centerX() + 10f * density, ty, smallTextPaint)
+                } else {
+                    canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
+                }
             }
             canvas.restoreToCount(sc)
         }
@@ -1067,9 +1224,12 @@ class KeyboardView(context: Context) : View(context) {
         if (action == "SPACE") tp.color = theme.muted
         val ty = p.rect.centerY() - (tp.descent() + tp.ascent()) / 2
         canvas.drawText(label, p.rect.centerX(), ty, tp)
-        if (action == "SPACE" && spaceSwiped) {
-            // subtle hint while swipe-moving the cursor
-            tp.color = accentColor
+        if (action == "SPACE" && (spaceSwiped || settings.langSwitchSlide)) {
+            // ‹ › hint: accent while swipe-moving the cursor
+            // (button mode); always-on muted in space-slide mode so
+            // the slide affordance is discoverable, accent once the
+            // slide has switched language.
+            tp.color = if (spaceSwiped) accentColor else theme.muted
             canvas.drawText("‹", p.rect.left + 18f * density, ty, tp)
             canvas.drawText("›", p.rect.right - 18f * density, ty, tp)
         }
@@ -1551,6 +1711,11 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun handleDown(pointerId: Int, x: Float, y: Float) {
+        // A held deferred space (pad / space-slide) commits before
+        // this new touch edits anything, preserving typing order.
+        // Same for a held deferred c/v letter.
+        if (pointerId != spacePointerId) flushDeferredSpace()
+        if (pointerId != pendingPointerId) flushPendingLetter()
         // A new touch supersedes any pending long-press and any visible
         // popup — but ONLY the popup. Dismissing all touch state here
         // (the old dismissPopups call) killed other fingers' DEL
@@ -1693,13 +1858,19 @@ class KeyboardView(context: Context) : View(context) {
         // swipe; a second thumb on space is a plain tap. On the
         // number pad the space is deferred to touch-up (M12): a
         // numeric field may reject it, so a swipe must never ask for
-        // a deletion of a space that was never inserted.
+        // a deletion of a space that was never inserted. Space-slide
+        // mode defers it the same way: a slide then switches
+        // language with no space inserted-then-removed (safe in
+        // password fields, where the char before the cursor must
+        // not be read), a plain tap inserts on touch-up, and
+        // another key landing first flushes it early (see
+        // flushDeferredSpace) so typing order never flips.
         var deferSpace = false
         if (p.key.action == "SPACE" && spacePointerId < 0) {
             resetSpaceGesture()
             spacePointerId = pointerId
             spaceStartX = x
-            spaceDeferred = mode == KbMode.NUMPAD
+            spaceDeferred = mode == KbMode.NUMPAD || settings.langSwitchSlide
             deferSpace = spaceDeferred
         }
         // fire immediately on touch-down: zero perceived typing lag
@@ -1707,7 +1878,15 @@ class KeyboardView(context: Context) : View(context) {
         // deferred pad space fires on touch-up instead, see handleUp.
         // A second thumb on space fires a plain space and, via
         // fireKey, marks the tracked gesture inconsistent.)
-        if (!deferSpace) fireKey(p.key, pointerId)
+        // c/v are the exception (hold = copy/paste): deferred so
+        // touch-down cannot replace the selection to be copied.
+        val deferLetter = mode == KbMode.ALPHA &&
+            (p.key.action == "c" || p.key.action == "v")
+        if (deferLetter) {
+            markSpaceInconsistent()
+            pendingPointerId = pointerId
+            pendingText = if (shiftState > 0) p.key.upperLabel else p.key.action
+        } else if (!deferSpace) fireKey(p.key, pointerId)
         if (p.key.action == "DEL") {
             // C1: never overwrite a live repeat runnable — a second
             // finger on DEL first cancels the previous repeat, so no
@@ -1745,7 +1924,11 @@ class KeyboardView(context: Context) : View(context) {
                 // BN punctuation key inserts dari; "." is its first alternate
                 val alts = if (banglaMode && p.key.action == ".") DARI_ALTS
                 else p.key.alternates
-                val pw = minOf(width / alts.size.toFloat(), 52f * density)
+                // Copy/Paste cells carry icon + word: wider cells.
+                val copyPaste = alts.firstOrNull() == "COPY" ||
+                    alts.firstOrNull() == "PASTE"
+                val pw = if (copyPaste) 68f * density
+                    else minOf(width / alts.size.toFloat(), 52f * density)
                 var startX = (p.rect.centerX() - pw * alts.size / 2)
                     .coerceIn(gapH, width - pw * alts.size - gapH)
                 // top row (number row): popup below the key, else above
@@ -1757,10 +1940,16 @@ class KeyboardView(context: Context) : View(context) {
                     startX += pw
                     Placed(Key(a, a), r)
                 }
-                altSelected = if (banglaMode && p.key.action == ".") 0 else alts.size / 2
+                // Copy/Paste (and dari ".") pre-select the first
+                // cell, so a plain hold-release copies/pastes.
+                altSelected = if (copyPaste ||
+                    (banglaMode && p.key.action == ".")) 0 else alts.size / 2
                 invalidate()
             }
-            handler.postDelayed(longPressRunnable!!, 350)
+            // Hold-C/V fires at 400 ms; other alternates keep 350.
+            val holdMs = if (p.key.action == "c" || p.key.action == "v")
+                400L else 350L
+            handler.postDelayed(longPressRunnable!!, holdMs)
         }
     }
 
@@ -1777,16 +1966,22 @@ class KeyboardView(context: Context) : View(context) {
             // Snapshot, then clear before listener calls (re-entry).
             val deferred = spaceDeferred
             val swiped = spaceSwiped
+            val slid = spaceSlid
+            val flushed = spaceFlushed
             val atCentre = spaceTargetSteps == 0 && spaceNetSteps == 0
             val restoreOwed = spaceRemoved && spaceConsistent
             val spacePlaced = pointerKeys[pointerId]
             resetSpaceGesture()
             if (deferred) {
-                // Pad space was never inserted on touch-down (M12):
-                // a tap (or a swipe that returned to centre) inserts
-                // it now; a real swipe inserts nothing and deletes
-                // nothing, so a rejected space can't eat a digit.
-                if (!cancelled && (!swiped || atCentre)) listener?.onSpace()
+                // Deferred space (pad M12 / space-slide) was never
+                // inserted on touch-down: a tap inserts it now; a
+                // cursor swipe that returned to centre also inserts
+                // it; a real swipe or a language slide inserts
+                // nothing and deletes nothing, so a rejected space
+                // can't eat a digit and a slide leaves no stray
+                // space. Already flushed early = already inserted.
+                if (!cancelled && !flushed && !slid &&
+                    (!swiped || atCentre)) listener?.onSpace()
             } else if (swiped && atCentre && restoreOwed && !cancelled) {
                 // Swiped back to centre: restore the taken-back
                 // space — only if it was really removed (not kept
@@ -1821,10 +2016,39 @@ class KeyboardView(context: Context) : View(context) {
             longPressRunnable = null
             if (!cancelled && altPopup.isNotEmpty() && altSelected >= 0) {
                 markSpaceInconsistent()
-                listener?.onAlternate(altPopup[altSelected].key.action)
+                val action = altPopup[altSelected].key.action
+                when {
+                    action == "COPY" -> {
+                        clearPendingLetter() // letter never inserted
+                        listener?.onCopySelection()
+                    }
+                    action == "PASTE" -> {
+                        clearPendingLetter()
+                        listener?.onPasteClipboard()
+                    }
+                    pendingPointerId == pointerId -> {
+                        // c/v alternate (ç / / :): the base letter
+                        // was deferred, never committed, so insert
+                        // the alternate directly — onAlternate would
+                        // delete the previous character instead, and
+                        // plain onText would feed ':'/'ç' into Avro
+                        // composing in Bangla mode.
+                        clearPendingLetter()
+                        if (shiftState == 1) { shiftState = 0; invalidate() }
+                        listener?.onHoldAlternate(action)
+                    }
+                    else -> listener?.onAlternate(action)
+                }
+            } else if (cancelled && pendingPointerId == pointerId) {
+                clearPendingLetter() // cancelled hold inserts nothing
             }
             if (altPopup.isNotEmpty()) { altPopup = emptyList(); altSelected = -1; invalidate() }
             altPointerId = -1
+        }
+        // Deferred c/v tap: released before the hold popup (or the
+        // popup was dismissed without a choice) — insert the letter.
+        if (pendingPointerId == pointerId) {
+            if (cancelled) clearPendingLetter() else insertPendingLetter()
         }
         val p = pointerKeys.remove(pointerId)
         if (p != null) {
@@ -1916,9 +2140,28 @@ class KeyboardView(context: Context) : View(context) {
                         }
                     }
                 }
-                if (spacePointerId >= 0) {
+                if (spacePointerId >= 0 && !spaceFlushed) {
                     val i = event.findPointerIndex(spacePointerId)
-                    if (i >= 0) {
+                    if (i >= 0 && settings.langSwitchSlide) {
+                        // Space-slide mode: crossing the threshold
+                        // switches language exactly once for this
+                        // gesture (either direction); releasing or
+                        // sliding back never switches again, and
+                        // cursor-swipe is off in this mode. The
+                        // toggle relayouts via setBanglaMode, which
+                        // dismisses touch state — so mark slid
+                        // BEFORE the call and touch no gesture state
+                        // after it. Spacebar label (English/অভ্র)
+                        // flips + haptic buzz = the feedback.
+                        val dx = event.getX(i) - spaceStartX
+                        if (!spaceSlid &&
+                            kotlin.math.abs(dx) >= 32f * density) {
+                            spaceSlid = true
+                            spaceSwiped = true
+                            listener?.onLanguageToggle()
+                            invalidate()
+                        }
+                    } else if (i >= 0) {
                         val dx = event.getX(i) - spaceStartX
                         val threshold = 26f * density
                         val stepPx = 15f * density

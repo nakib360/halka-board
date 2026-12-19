@@ -1080,6 +1080,137 @@ class HalkaImeService : InputMethodService(), KeyListener {
         saveClipHistory()
     }
 
+    override fun onHoldAlternate(text: String) {
+        // ç / / : from the hold-C/V popup: commit the composing
+        // word as-is, then the alternate literally — never through
+        // Avro composing (':' would become বিসর্গ) and never by
+        // deleting a base letter that was never inserted.
+        buzz()
+        val ic = currentInputConnection ?: return
+        lastWasSpace = false
+        commitComposing(ic)
+        try { ic.commitText(text, 1) } catch (_: Exception) { return }
+        clearCurrentWord()
+        keyboardView?.setSuggestions(emptyList())
+    }
+
+    // ---------- hold-C copy / hold-V paste ----------
+    /**
+     * Copy the current selection (hold C). Blocked in password/
+     * sensitive fields — the selected text there is never read.
+     * Prefers the editor's own copy action, so a huge selection is
+     * never materialised in this process; falls back to reading
+     * the selection and setting the clip directly. Clipboard
+     * history still only collects it when the user opted in, via
+     * syncClipboard's existing gates (opt-in, non-sensitive field,
+     * sensitive-clip marker).
+     */
+    override fun onCopySelection() {
+        if (sensitiveField) {
+            Toast.makeText(this,
+                if (banglaMode) "পাসওয়ার্ড ফিল্ডে কপি বন্ধ"
+                else "Copy is off in password fields",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        commitComposing(ic)
+        // Tracked indices prove a selection without reading it.
+        // Known-empty selection: light feedback, nothing copied
+        // (an editor copy action with no selection must not claim
+        // success or disturb the clipboard). Unknown indices fall
+        // through to the getSelectedText check below.
+        val lo = minOf(selectionStart, selectionEnd)
+        val hi = maxOf(selectionStart, selectionEnd)
+        if (lo >= 0 && hi == lo) {
+            Toast.makeText(this,
+                if (banglaMode) "আগে লেখা সিলেক্ট করো"
+                else "Select text first",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        val copied = if (lo >= 0 && hi > lo) try {
+            ic.performContextMenuAction(android.R.id.copy)
+        } catch (_: Exception) { false } else false
+        if (copied) {
+            buzz()
+            syncClipboard() // history only if opted in (gated inside)
+            Toast.makeText(this,
+                if (banglaMode) "কপি হয়েছে" else "Copied",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        val selected = try { ic.getSelectedText(0) } catch (_: Exception) { null }
+        if (selected.isNullOrEmpty()) {
+            Toast.makeText(this,
+                if (banglaMode) "আগে লেখা সিলেক্ট করো"
+                else "Select text first",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val cm = clipboardManager
+                ?: getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("HalkaBoard",
+                selected.subSequence(0,
+                    minOf(selected.length, MAX_COPY_CHARS))))
+        } catch (_: Exception) { return }
+        buzz()
+        syncClipboard()
+        Toast.makeText(this,
+            if (banglaMode) "কপি হয়েছে" else "Copied",
+            Toast.LENGTH_SHORT).show()
+    }
+
+    /**
+     * Paste the system clipboard (hold V). Blocked in password/
+     * sensitive fields. Plain/HTML text only — URI/Intent clips
+     * are not read (content-provider I/O on the main thread can
+     * block; same rule as clipboard history). Length is capped
+     * before copying so a giant clip cannot hang a 2 GB phone.
+     */
+    override fun onPasteClipboard() {
+        if (sensitiveField) {
+            Toast.makeText(this,
+                if (banglaMode) "পাসওয়ার্ড ফিল্ডে পেস্ট বন্ধ"
+                else "Paste is off in password fields",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        val text = try {
+            val cm = clipboardManager
+                ?: getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip
+            if (clip == null || clip.itemCount == 0) null
+            else {
+                val item = clip.getItemAt(0)
+                val raw = item.text ?: item.htmlText?.let { html ->
+                    val slice = html.substring(0,
+                        minOf(html.length, MAX_PASTE_CHARS * 2))
+                    if (Build.VERSION.SDK_INT >= 24)
+                        Html.fromHtml(slice, Html.FROM_HTML_MODE_LEGACY)
+                    else @Suppress("DEPRECATION") Html.fromHtml(slice)
+                }
+                raw?.subSequence(0, minOf(raw.length, MAX_PASTE_CHARS))
+                    ?.toString()
+            }
+        } catch (_: Exception) { null }
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(this,
+                if (banglaMode) "ক্লিপবোর্ড খালি" else "Clipboard is empty",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        buzz()
+        commitComposing(ic)
+        lastWasSpace = false
+        try { ic.commitText(text, 1) } catch (_: Exception) { return }
+        clearCurrentWord()
+        keyboardView?.setSuggestions(emptyList())
+        maybeAutoCapitalize()
+    }
+
     // ---------- spacebar swipe ----------
     override fun onCursorMoveTracked(steps: Int, removeSpace: Boolean,
                                      outcome: CursorMoveOutcome) {
@@ -1128,6 +1259,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
         const val MAX_CLIP_HISTORY = 10
         const val MAX_CLIP_CHARS = 2000
         const val MAX_COMPOSING_CHARS = 64
+        // Hold-C/V caps: far above any normal copy/paste, low
+        // enough that one giant clip cannot hang a 2 GB phone.
+        const val MAX_COPY_CHARS = 100_000
+        const val MAX_PASTE_CHARS = 100_000
     }
 }
 

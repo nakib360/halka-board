@@ -107,7 +107,7 @@ class MainActivity : Activity() {
         buildTypingSection(content)
         buildFeaturesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.0.0", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.1.0", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -409,7 +409,87 @@ class MainActivity : Activity() {
             IconKind.HASH, tr("Auto number pad", "নাম্বার প্যাড অটো-খুলবে"),
             tr("Open number pad in number/phone fields", "সংখ্যা/ফোনের ঘরে নাম্বার প্যাড খুলবে"), current.autoNumberPadOn
         ) { current = current.copy(autoNumberPadOn = it); persist() })
+        card.addView(divider())
+        card.addView(buildLangSwitchBlock())
         parent.addView(card)
+    }
+
+    /**
+     * Language-switch choice: EN/BN button (default) vs spacebar
+     * slide. Segmented pill + a plain explanation of the selected
+     * system, including the cursor-swipe trade-off, so the choice
+     * is transparent before it is made. Persisted immediately;
+     * the pinned preview shows the bottom row either way.
+     */
+    private fun buildLangSwitchBlock(): LinearLayout {
+        val block = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        block.addView(rowHeader(
+            IconKind.GLOBE, tr("Language switch", "ভাষা বদলানো"),
+            tr("How to switch English ⇄ বাংলা", "English ⇄ বাংলা কীভাবে বদলাবে"),
+            verticalPadding = 12
+        ))
+        val segmented = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(surfaceAlt, 999, hairline)
+            setPadding(3.dp(), 3.dp(), 3.dp(), 3.dp())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = 16.dp(); rightMargin = 16.dp() }
+        }
+        val explanation = text("", 13f, textMuted).apply {
+            setLineSpacing(0f, 1.4f)
+            setPadding(16.dp(), 10.dp(), 16.dp(), 14.dp())
+        }
+        val options = listOf(
+            false to tr("EN/BN button", "EN/BN বাটন"),
+            true to "Space slide"
+        )
+        val optionViews = mutableListOf<TextView>()
+        fun refresh() {
+            options.forEachIndexed { idx, (slide, _) ->
+                val selected = current.langSwitchSlide == slide
+                optionViews[idx].setTextColor(if (selected) accentInk else textSecondary)
+                optionViews[idx].background =
+                    if (selected) rounded(accent, 999) else null
+            }
+            explanation.text = if (current.langSwitchSlide) tr(
+                "Slide left or right on the spacebar to switch " +
+                    "English ⇄ বাংলা. No EN/BN key — the spacebar " +
+                    "gets wider. Spacebar slide then switches " +
+                    "language instead of moving the cursor.",
+                "স্পেসবারে বাঁয়ে/ডানে slide করলেই English ⇄ বাংলা " +
+                    "বদলে যাবে। EN/BN বাটন থাকবে না — স্পেসবার বড় " +
+                    "হবে। তখন space slide-এ কার্সর সরবে না, ভাষা বদলাবে।"
+            ) else tr(
+                "EN/BN key sits on the bottom row. Sliding on " +
+                    "the spacebar moves the cursor.",
+                "নিচের সারিতে EN/BN বাটন থাকবে। স্পেসবারে " +
+                    "সোয়াইপ করলে কার্সর সরবে।"
+            )
+        }
+        for ((slide, label) in options) {
+            val option = text(label, 14f, textSecondary, medium = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(12.dp(), 9.dp(), 12.dp(), 9.dp())
+                isClickable = true
+                isFocusable = true
+                contentDescription = label
+                setOnClickListener {
+                    if (current.langSwitchSlide != slide) {
+                        current = current.copy(langSwitchSlide = slide)
+                        persist(); refresh()
+                    }
+                }
+            }
+            optionViews.add(option)
+            segmented.addView(option, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        block.addView(segmented)
+        block.addView(explanation)
+        refresh()
+        return block
     }
 
     private fun buildTypingSection(parent: LinearLayout) {
@@ -510,7 +590,8 @@ class MainActivity : Activity() {
         val card = groupCard()
         val features = listOf(
             Triple(IconKind.GLOBE, tr("English + Bangla", "English + বাংলা"),
-                tr("Switch with EN / BN, mode on the spacebar", "EN / BN বাটনে বদলাও, স্পেসবারে মোড")),
+                tr("EN/BN button or spacebar slide — your choice in Layout",
+                    "EN/BN বাটন বা space slide — লেআউটে তোমার পছন্দ")),
             Triple(IconKind.LIST, tr("Suggestion bar", "সাজেশন বার"),
                 tr("Typed word in the middle, suggestions on both sides", "লেখা শব্দ মাঝখানে, সাজেশন দুই পাশে")),
             Triple(IconKind.SMILE, tr("All emoji", "সব ইমোজি"),
@@ -526,11 +607,15 @@ class MainActivity : Activity() {
             Triple(IconKind.CLIPBOARD, tr("Clipboard", "ক্লিপবোর্ড"),
                 tr("Optional, off by default: last 10 copies, only on this phone",
                     "ঐচ্ছিক, ডিফল্টে বন্ধ: শেষ ১০টি কপি, শুধু এই ফোনেই থাকে")),
+            Triple(IconKind.CLIPBOARD, tr("Hold C / V", "C / V ধরে রাখো"),
+                tr("Hold C to copy the selection, hold V to paste",
+                    "C ধরে রাখলে সিলেক্ট করা লেখা কপি, V ধরে রাখলে পেস্ট")),
             Triple(IconKind.MIC, tr("Voice typing", "ভয়েস টাইপিং"),
                 tr("Bangla/English via Android's speech service (may be online)",
                     "বাংলা/English — Android-এর স্পিচ সার্ভিসে (অনলাইন হতে পারে)")),
             Triple(IconKind.LIST, tr("Spacebar swipe", "স্পেসবার সোয়াইপ"),
-                tr("Swipe the spacebar to move the cursor", "স্পেসবারে সোয়াইপ করলে কার্সর সরে")),
+                tr("Button mode: moves the cursor. Slide mode: switches language",
+                    "বাটন মোডে কার্সর সরে, slide মোডে ভাষা বদলায়")),
             Triple(IconKind.FEATHER, tr("Lightweight design", "হালকা ডিজাইন"),
                 tr("One Canvas view, fast even on 2 GB RAM", "একটাই Canvas ভিউ, 2 GB RAM-এও দ্রুত"))
         )
@@ -1214,9 +1299,15 @@ class MainActivity : Activity() {
                     key(x, top, kw, label, fill, labelColor, icon)
                     x += kw + gap
                 }
-                bottomKey(1.5f, "EN", t.special, t.text)
-                bottomKey(1f, null, t.special, t.text, KbIcon.GLOBE)
-                bottomKey(4.5f, "বাংলা", t.key, t.muted)
+                if (s.langSwitchSlide) {
+                    // No EN/BN key; its width goes to the spacebar.
+                    bottomKey(1f, null, t.special, t.text, KbIcon.GLOBE)
+                    bottomKey(6f, "বাংলা", t.key, t.muted)
+                } else {
+                    bottomKey(1.5f, "EN", t.special, t.text)
+                    bottomKey(1f, null, t.special, t.text, KbIcon.GLOBE)
+                    bottomKey(4.5f, "বাংলা", t.key, t.muted)
+                }
                 bottomKey(1f, ",", t.special, t.text)
                 bottomKey(2f, null, accentColor, accentInk, KbIcon.ENTER)
             }

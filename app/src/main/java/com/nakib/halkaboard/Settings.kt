@@ -32,6 +32,12 @@ data class KbSettings(
     // (the key's presence means a value was persisted for them).
     val clipboardOn: Boolean = false,
     val accentOverride: Int = 0, // 0 = theme accent
+    // Language switching: false = EN/BN button on the bottom row
+    // (default, the original habit; spacebar swipe moves the
+    // cursor), true = Ridmik-style spacebar slide (no EN/BN button,
+    // wider spacebar; spacebar swipe switches language instead of
+    // moving the cursor).
+    val langSwitchSlide: Boolean = false,
     val appBangla: Boolean = true // app UI language: true = Bangla, false = English
 ) {
     companion object {
@@ -105,6 +111,8 @@ data class KbSettings(
                 // a present key keeps the existing user's choice.
                 clipboardOn = p.safeBoolean("clipboard_on", false, bad),
                 accentOverride = p.safeInt("accent", 0, bad),
+                // Absent key (fresh install / reset) = EN/BN button.
+                langSwitchSlide = p.safeBoolean("lang_switch_slide", false, bad),
                 appBangla = p.safeBoolean("app_bangla", true, bad)
             )
             if (bad.isNotEmpty()) {
@@ -138,6 +146,7 @@ data class KbSettings(
                 .putBoolean("toolbar_on", s.toolbarOn)
                 .putBoolean("clipboard_on", s.clipboardOn)
                 .putInt("accent", s.accentOverride)
+                .putBoolean("lang_switch_slide", s.langSwitchSlide)
                 .putBoolean("app_bangla", s.appBangla)
                 .apply()
         }
@@ -162,7 +171,9 @@ data class KbSettings(
             val bangla = try { p.getBoolean("app_bangla", true) } catch (_: Exception) { true }
             // Clipboard history is NOT preserved across a reset: reset
             // returns clipboard history to its opt-in default (off),
-            // so the stored copies go with it.
+            // so the stored copies go with it. The language-switch
+            // choice likewise returns to its default (EN/BN button);
+            // only the app UI language above survives a reset.
             p.edit().clear().apply()
             val e = p.edit()
             if (recent != null) e.putString("recent_emoji", recent)
