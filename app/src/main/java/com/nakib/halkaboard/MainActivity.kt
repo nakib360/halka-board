@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
@@ -19,10 +20,12 @@ import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.min
 
 /**
@@ -78,6 +81,10 @@ class MainActivity : Activity() {
     private val themeChecks = mutableListOf<View>()
     private val accentDots = mutableListOf<AccentDotView>()
     private lateinit var accentCaption: TextView
+    private var updateDialog: AlertDialog? = null
+    private var updateDownloading = false
+    private var pendingUpdateVersion: String? = null
+    private var awaitingInstallPermission = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,7 +115,7 @@ class MainActivity : Activity() {
         buildFeaturesSection(content)
         buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.2.4", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.2.5", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -126,7 +133,9 @@ class MainActivity : Activity() {
         // the keyboard path.
         UpdateCheck.scheduleDaily(this)
         UpdateCheck.maybeRequestNotificationPermission(this)
-        UpdateCheck.maybeCheck(this)
+        UpdateCheck.maybeCheck(this, onUpdate = { version ->
+            showUpdatePopup(version)
+        })
         refreshThemeSelection()
         refreshAccentSelection()
         refreshPreview()
@@ -135,6 +144,237 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::statusTitle.isInitialized) refreshStatus()
+        if (awaitingInstallPermission) {
+            awaitingInstallPermission = false
+            val version = pendingUpdateVersion
+            pendingUpdateVersion = null
+            if (version != null && UpdateCheck.canInstall(this)) {
+                if (updateDialog?.isShowing == true) {
+                    startPopupDownload(version)
+                } else {
+                    UpdateCheck.startDownload(this, version)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------- update popup
+
+    /**
+     * Centred "Update available" popup (always English, like
+     * Single Thread). "Update now" downloads with progress inside
+     * this same popup, then opens the system installer; after
+     * installing, the app relaunches into itself. "Later" hides
+     * it for this version for 24 h.
+     */
+    private fun showUpdatePopup(version: String, force: Boolean = false) {
+        if (!UpdateCheck.isNewer(version, UpdateCheck.currentVersion(this))) {
+            UpdateCheck.setUpdateAvailable(this, null)
+            return
+        }
+        if (isFinishing || isDestroyed) return
+        if (!current.updateCheckOn) return
+        if (updateDialog?.isShowing == true || updateDownloading) return
+        if (!force &&
+            UpdateCheck.updateDismissedVersion(this) == version &&
+            System.currentTimeMillis() -
+                UpdateCheck.updateDismissedAt(this) < 24L * 60 * 60 * 1000
+        ) return
+
+        val message = TextView(this).apply {
+            text = "HalkaBoard $version is available. Your app " +
+                "version is low. A new version is available with " +
+                "security fixes and feature improvements. Update " +
+                "now to stay protected and get the latest " +
+                "improvements."
+            textSize = 15f
+            setTextColor(textSecondary)
+            setLineSpacing(0f, 1.35f)
+        }
+        val progress = ProgressBar(
+            this, null, android.R.attr.progressBarStyleHorizontal
+        ).apply {
+            max = 100
+            progress = 0
+            visibility = View.GONE
+            progressTintList = ColorStateList.valueOf(accent)
+            progressBackgroundTintList =
+                ColorStateList.valueOf(surfaceAlt)
+            indeterminateTintList = ColorStateList.valueOf(accent)
+            minimumHeight = 6.dp()
+            layoutParams = LinearLayout.LayoutParams(-1, 6.dp()).apply {
+                topMargin = 16.dp()
+            }
+        }
+        val progressText = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(textSecondary)
+            visibility = View.GONE
+            setPadding(0, 8.dp(), 0, 0)
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24.dp(), 8.dp(), 24.dp(), 4.dp())
+            addView(message)
+            addView(progress)
+            addView(progressText)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Update available")
+            .setView(content)
+            .setCancelable(false)
+            .setNegativeButton("Later") { _, _ ->
+                UpdateCheck.setUpdateDismissed(this, version)
+            }
+            .setPositiveButton("Update now", null)
+            .create()
+        dialog.setOnShowListener {
+            val updateBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val laterBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+            updateBtn.setTextColor(accent)
+            laterBtn.setTextColor(textMuted)
+            updateBtn.setOnClickListener {
+                if (!UpdateCheck.canInstall(this)) {
+                    message.text = "To update itself, HalkaBoard " +
+                        "needs permission to install apps. You can " +
+                        "turn this off again in Settings."
+                    updateBtn.text = "Open Settings"
+                    updateBtn.setOnClickListener {
+                        pendingUpdateVersion = version
+                        awaitingInstallPermission = true
+                        try {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:$packageName")
+                                )
+                            )
+                        } catch (_: Exception) {
+                            awaitingInstallPermission = false
+                            Toast.makeText(
+                                this, "Could not open Settings",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    return@setOnClickListener
+                }
+                startPopupDownload(version)
+            }
+        }
+        dialog.setOnDismissListener {
+            if (updateDialog === dialog) updateDialog = null
+        }
+        dialog.window?.decorView?.tag =
+            arrayOf(message, progress, progressText)
+        updateDialog = dialog
+        dialog.show()
+    }
+
+    /** Download inside the popup: progress bar + % in the dialog. */
+    private fun startPopupDownload(version: String) {
+        if (!UpdateCheck.isNewer(version, UpdateCheck.currentVersion(this))) {
+            UpdateCheck.setUpdateAvailable(this, null)
+            updateDialog?.dismiss()
+            return
+        }
+        val dialog = updateDialog
+        if (dialog == null || !dialog.isShowing) {
+            UpdateCheck.startDownload(this, version)
+            return
+        }
+        if (updateDownloading) return
+        updateDownloading = true
+        @Suppress("UNCHECKED_CAST")
+        val views = dialog.window?.decorView?.tag as? Array<View>
+        val message = views?.getOrNull(0) as? TextView
+        val progress = views?.getOrNull(1) as? ProgressBar
+        val progressText = views?.getOrNull(2) as? TextView
+        val updateBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        val laterBtn = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        val startedAt = System.currentTimeMillis()
+        message?.text = "Downloading the update…"
+        progress?.visibility = View.VISIBLE
+        progress?.isIndeterminate = false
+        progress?.progress = 0
+        progressText?.visibility = View.VISIBLE
+        progressText?.text = "Downloading… 0%"
+        updateBtn.isEnabled = false
+        laterBtn.isEnabled = false
+        UpdateCheck.notifyProgress(this, version, -1)
+        Thread {
+            val file = UpdateCheck.downloadAndVerify(this, version) { pct ->
+                UpdateCheck.notifyProgress(this, version, pct)
+                runOnUiThread {
+                    if (dialog.isShowing) {
+                        progress?.isIndeterminate = false
+                        progress?.progress = pct
+                        progressText?.text = "Downloading… $pct%"
+                    }
+                }
+            }
+            runOnUiThread {
+                updateDownloading = false
+                if (!dialog.isShowing) {
+                    if (file != null) {
+                        UpdateCheck.setUpdateRelaunch(this, true)
+                        if (!UpdateCheck.install(this, file, version)) {
+                            UpdateCheck.setUpdateRelaunch(this, false)
+                        }
+                    }
+                    return@runOnUiThread
+                }
+                if (file == null) {
+                    message?.text = "Download failed. " +
+                        "Check your connection and try again."
+                    progress?.visibility = View.GONE
+                    progressText?.visibility = View.GONE
+                    updateBtn.text = "Try again"
+                    updateBtn.isEnabled = true
+                    laterBtn.isEnabled = true
+                    updateBtn.setOnClickListener {
+                        startPopupDownload(version)
+                    }
+                    UpdateCheck.notifyStatus(
+                        this, "Download failed",
+                        "Check your connection. Tap to try again",
+                        retryVersion = version, autoCancel = false
+                    )
+                } else {
+                    progress?.isIndeterminate = false
+                    progress?.progress = 100
+                    progressText?.text = "Downloading… 100%"
+                    message?.text =
+                        "Downloaded. Confirm the update to finish."
+                    UpdateCheck.notifyProgress(
+                        this, version, 100, "Opening installer…"
+                    )
+                    // Keep full progress visible briefly (small APK
+                    // may finish instantly), then hand to installer.
+                    val shownMs = System.currentTimeMillis() - startedAt
+                    val waitMs = (900L - shownMs).coerceAtLeast(350L)
+                    progressText?.postDelayed({
+                        if (!dialog.isShowing) return@postDelayed
+                        progressText.text = "Opening installer…"
+                        UpdateCheck.setUpdateRelaunch(this, true)
+                        val ok = UpdateCheck.install(this, file, version)
+                        if (ok) {
+                            dialog.dismiss()
+                        } else {
+                            UpdateCheck.setUpdateRelaunch(this, false)
+                            message?.text = "Update failed. " +
+                                "Could not start the installer."
+                            updateBtn.text = "Try again"
+                            updateBtn.isEnabled = true
+                            laterBtn.isEnabled = true
+                            updateBtn.setOnClickListener {
+                                startPopupDownload(version)
+                            }
+                        }
+                    }, waitMs)
+                }
+            }
+        }.apply { isDaemon = true; name = "halka-popup-download" }.start()
     }
 
     private fun persist() {
@@ -654,13 +894,14 @@ class MainActivity : Activity() {
             UpdateCheck.scheduleDaily(this)
             if (on) {
                 UpdateCheck.maybeRequestNotificationPermission(this)
-                UpdateCheck.maybeCheck(this, force = true)
+                UpdateCheck.maybeCheck(this, force = true,
+                    onUpdate = { v -> showUpdatePopup(v, force = true) })
             }
         })
         card.addView(divider())
         val checkNow = rowHeader(
             IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
-            tr("Current version: 1.2.4", "বর্তমান version: 1.2.4"),
+            tr("Current version: 1.2.5", "বর্তমান version: 1.2.5"),
             trailing = ChevronView()
         )
         checkNow.isClickable = true
@@ -670,11 +911,13 @@ class MainActivity : Activity() {
                 this, "Checking for updates…",
                 android.widget.Toast.LENGTH_SHORT
             ).show()
-            UpdateCheck.maybeCheck(this, force = true) { message ->
-                android.widget.Toast.makeText(
-                    this, message, android.widget.Toast.LENGTH_LONG
-                ).show()
-            }
+            UpdateCheck.maybeCheck(this, force = true,
+                onResult = { message ->
+                    android.widget.Toast.makeText(
+                        this, message, android.widget.Toast.LENGTH_LONG
+                    ).show()
+                },
+                onUpdate = { v -> showUpdatePopup(v, force = true) })
         }
         card.addView(checkNow)
         parent.addView(card)

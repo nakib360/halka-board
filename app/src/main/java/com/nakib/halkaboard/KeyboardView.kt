@@ -1775,7 +1775,14 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun showPreview(pointerId: Int, p: Placed, x: Float) {
-        if (!settings.previewOn || p.key.action.length != 1) {
+        // No key-press preview bubble on the number pad (user
+        // direction 2026-12-20): digits/operators are large and
+        // unambiguous, the bubble only gets in the way. The main
+        // keyboard preview is unchanged. Long-press alternates on
+        // the pad still open their picker — that is how = _ ( ) :
+        // are reached, a different mechanism from this bubble.
+        if (mode == KbMode.NUMPAD || !settings.previewOn ||
+            p.key.action.length != 1) {
             previewText = null; previewPointerId = -1; return
         }
         var text = p.key.action

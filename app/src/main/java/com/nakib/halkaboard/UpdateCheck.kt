@@ -43,6 +43,14 @@ import java.net.URL
  * trampoline / BAL rules on some versions), the notification turns
  * into "tap to install" instead of failing silently.
  *
+ * In-app popup (1.2.5, like Single Thread): when an update is
+ * known, opening the app shows a centred "Update available"
+ * popup; "Update now" downloads with progress inside the popup
+ * (mirrored in the notification), then opens the installer, and
+ * after installing the app relaunches into itself. The
+ * notification flow above keeps working unchanged. All popup /
+ * notification / toast text is English.
+ *
  * Privacy: the only network traffic is the release check and, after
  * the user taps, the APK download. Nothing typed or copied is sent.
  */
@@ -55,6 +63,12 @@ object UpdateCheck {
     private const val KEY_LAST_CHECK = "update_last_check_ms"
     private const val KEY_NOTIFIED = "update_notified_version"
     private const val KEY_NOTIF_ASKED = "update_notif_permission_asked"
+    private const val KEY_AVAILABLE = "update_available_version"
+    private const val KEY_DISMISSED_VERSION = "update_dismissed_version"
+    private const val KEY_DISMISSED_AT = "update_dismissed_at"
+    private const val KEY_RELAUNCH_AT = "update_relaunch_at"
+    internal const val MIN_APK_BYTES = 50_000L
+    internal const val MAX_APK_BYTES = 20_000_000L
     const val CHANNEL_ID = "updates"
     const val NOTIFICATION_ID = 1200
     private const val DAY_MS = 24L * 60 * 60 * 1000
@@ -96,15 +110,74 @@ object UpdateCheck {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
+    /** Newer version known to exist, cached for the in-app popup. */
+    fun updateAvailable(context: Context): String? = try {
+        prefs(context).getString(KEY_AVAILABLE, null)
+    } catch (_: Exception) { null }
+
+    fun setUpdateAvailable(context: Context, v: String?) {
+        try {
+            val e = prefs(context).edit()
+            if (v == null) e.remove(KEY_AVAILABLE)
+            else e.putString(KEY_AVAILABLE, v)
+            e.apply()
+        } catch (_: Exception) {}
+    }
+
+    /** "Later" on the popup: don't nag same version for 24 h. */
+    fun updateDismissedVersion(context: Context): String? = try {
+        prefs(context).getString(KEY_DISMISSED_VERSION, null)
+    } catch (_: Exception) { null }
+
+    fun updateDismissedAt(context: Context): Long = try {
+        prefs(context).getLong(KEY_DISMISSED_AT, 0L)
+    } catch (_: Exception) { 0L }
+
+    fun setUpdateDismissed(context: Context, version: String) {
+        try {
+            prefs(context).edit()
+                .putString(KEY_DISMISSED_VERSION, version)
+                .putLong(KEY_DISMISSED_AT, System.currentTimeMillis())
+                .apply()
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Set (commit: survives update process death) when the user
+     * starts an update from the in-app popup. On
+     * MY_PACKAGE_REPLACED the new version relaunches the app.
+     * Notification updates never set this. Stale >10 min ignored.
+     */
+    fun updateRelaunchAt(context: Context): Long = try {
+        prefs(context).getLong(KEY_RELAUNCH_AT, 0L)
+    } catch (_: Exception) { 0L }
+
+    fun setUpdateRelaunch(context: Context, on: Boolean) {
+        try {
+            val e = prefs(context).edit()
+            if (on) e.putLong(KEY_RELAUNCH_AT, System.currentTimeMillis())
+            else e.remove(KEY_RELAUNCH_AT)
+            e.commit()
+        } catch (_: Exception) {}
+    }
+
     fun maybeCheck(
         context: Context,
         force: Boolean = false,
-        onResult: ((String) -> Unit)? = null
+        onResult: ((String) -> Unit)? = null,
+        onUpdate: ((String) -> Unit)? = null
     ) {
         val app = context.applicationContext
         if (!KbSettings.load(app).updateCheckOn) {
             onResult?.invoke("Update check is off")
             return
+        }
+        // Cached known update: popup immediately, no network needed.
+        val cached = updateAvailable(app)
+        if (cached != null && isNewer(cached, currentVersion(app))) {
+            onUpdate?.invoke(cached)
+        } else if (cached != null) {
+            setUpdateAvailable(app, null)
         }
         val p = prefs(app)
         val now = System.currentTimeMillis()
@@ -122,6 +195,7 @@ object UpdateCheck {
             }
             val version = result.removePrefix("v")
             if (isNewer(version, currentVersion(app))) {
+                setUpdateAvailable(app, version)
                 val already = try {
                     p.getString(KEY_NOTIFIED, null)
                 } catch (_: Exception) { null }
@@ -131,11 +205,17 @@ object UpdateCheck {
                         p.edit().putString(KEY_NOTIFIED, version).apply()
                     } catch (_: Exception) {}
                 }
-                if (onResult != null) main.post {
-                    onResult("Update available: HalkaBoard $version")
+                main.post {
+                    onUpdate?.invoke(version)
+                    onResult?.invoke(
+                        "Update available: HalkaBoard $version"
+                    )
                 }
-            } else if (onResult != null) {
-                main.post { onResult("You're up to date") }
+            } else {
+                setUpdateAvailable(app, null)
+                if (onResult != null) {
+                    main.post { onResult("You're up to date") }
+                }
             }
         }.apply { isDaemon = true; name = "halka-update-check" }.start()
     }
@@ -283,6 +363,168 @@ object UpdateCheck {
         } catch (_: Exception) { /* permission UI unavailable */ }
     }
 
+    /** Download progress in the update notification. */
+    fun notifyProgress(
+        context: Context, version: String, pct: Int,
+        label: String? = null
+    ) {
+        try {
+            val nm = context.getSystemService(
+                Context.NOTIFICATION_SERVICE
+            ) as NotificationManager
+            val text = label ?: if (pct >= 0) {
+                "Downloading… $pct%"
+            } else {
+                "Downloading…"
+            }
+            nm.notify(
+                NOTIFICATION_ID,
+                builder(context)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setContentTitle("Downloading HalkaBoard $version")
+                    .setContentText(text)
+                    .setProgress(100, pct.coerceAtLeast(0), pct < 0)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .build()
+            )
+        } catch (_: Exception) { /* progress is best-effort */ }
+    }
+
+    fun canInstall(context: Context): Boolean =
+        Build.VERSION.SDK_INT < 26 ||
+            context.packageManager.canRequestPackageInstalls()
+
+    /**
+     * Download + verify the release APK. Blocking: call off the
+     * main thread. [onProgress] gets 0..100. Verified file or
+     * null; reuses an already-verified file; partials never install.
+     */
+    fun downloadAndVerify(
+        context: Context, version: String,
+        onProgress: (Int) -> Unit
+    ): File? {
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val target = File(dir, "HalkaBoard-$version.apk")
+        dir.listFiles()?.forEach {
+            if (it.name != target.name) it.delete()
+        }
+        if (target.exists() && verify(context, target, version)) {
+            onProgress(100)
+            return target
+        }
+        target.delete()
+        val partial = File(dir, "HalkaBoard-$version.apk.part")
+        partial.delete()
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(apkUrl(version)).openConnection()
+                as HttpURLConnection).apply {
+                connectTimeout = 10000
+                readTimeout = 30000
+                setRequestProperty("User-Agent", "HalkaBoard")
+            }
+            if (conn.responseCode != 200) return null
+            val expected = conn.contentLengthLong
+            if (expected > MAX_APK_BYTES) return null
+            var total = 0L
+            var lastPct = -1
+            var lastAt = 0L
+            conn.inputStream.use { input ->
+                partial.outputStream().use { out ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > MAX_APK_BYTES) return null
+                        out.write(buf, 0, n)
+                        if (expected > 0) {
+                            val pct = (total * 100 / expected).toInt()
+                            val now = System.currentTimeMillis()
+                            if (pct != lastPct && now - lastAt >= 300) {
+                                lastPct = pct
+                                lastAt = now
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                }
+            }
+            if (total < MIN_APK_BYTES) return null
+            if (expected > 0 && total != expected) return null
+            if (!verify(context, partial, version)) return null
+            if (!partial.renameTo(target)) return null
+            onProgress(100)
+            return target
+        } catch (_: Exception) {
+            return null
+        } finally {
+            conn?.disconnect()
+            partial.delete()
+        }
+    }
+
+    private fun verify(
+        context: Context, file: File, version: String
+    ): Boolean {
+        return try {
+            if (file.length() < MIN_APK_BYTES ||
+                file.length() > MAX_APK_BYTES
+            ) return false
+            FileInputStream(file).use { fis ->
+                if (fis.read() != 'P'.code || fis.read() != 'K'.code) {
+                    return false
+                }
+            }
+            @Suppress("DEPRECATION")
+            val info = context.packageManager.getPackageArchiveInfo(
+                file.absolutePath, 0
+            ) ?: return false
+            info.packageName == context.packageName &&
+                info.versionName == version &&
+                isNewer(info.versionName, currentVersion(context))
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun clearCachedApks(context: Context) {
+        try {
+            File(context.cacheDir, "updates").listFiles()
+                ?.forEach { it.delete() }
+        } catch (_: Exception) {}
+    }
+
+    /** Commit a verified APK to the system installer. */
+    fun install(context: Context, file: File, version: String): Boolean {
+        return try {
+            val installer = context.packageManager.packageInstaller
+            val params = PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            ).apply { setAppPackageName(context.packageName) }
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("apk", 0, file.length()).use { out ->
+                    FileInputStream(file).use { it.copyTo(out) }
+                    session.fsync(out)
+                }
+                val statusIntent = Intent(context, UpdateReceiver::class.java)
+                    .setAction(ACTION_INSTALL_STATUS)
+                    .putExtra(EXTRA_VERSION, version)
+                val pending = PendingIntent.getBroadcast(
+                    context, sessionId, statusIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or
+                        PendingIntent.FLAG_MUTABLE
+                )
+                session.commit(pending.intentSender)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /** Start the background download (no app UI). */
     fun startDownload(context: Context, version: String) {
         val intent = Intent(context, UpdateDownloadService::class.java)
@@ -327,7 +569,29 @@ class UpdateReceiver : BroadcastReceiver() {
                     ) as NotificationManager
                     nm.cancel(UpdateCheck.NOTIFICATION_ID)
                 } catch (_: Exception) {}
+                UpdateCheck.setUpdateAvailable(context, null)
+                UpdateCheck.clearCachedApks(context)
                 UpdateCheck.scheduleDaily(context)
+                // Started from the in-app popup: land back inside
+                // the new version. Background updates never set
+                // this flag. Stale flags (>10 min) ignored.
+                val relaunchAt = UpdateCheck.updateRelaunchAt(context)
+                if (relaunchAt > 0L) {
+                    UpdateCheck.setUpdateRelaunch(context, false)
+                    if (System.currentTimeMillis() - relaunchAt <
+                        10L * 60 * 1000
+                    ) {
+                        try {
+                            context.startActivity(
+                                Intent(context, MainActivity::class.java)
+                                    .addFlags(
+                                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                                    )
+                            )
+                        } catch (_: Exception) { /* best effort */ }
+                    }
+                }
             }
             else -> {
                 UpdateCheck.scheduleDaily(context)
@@ -416,8 +680,6 @@ class UpdateReceiver : BroadcastReceiver() {
 class UpdateDownloadService : Service() {
 
     companion object {
-        private const val MIN_APK_BYTES = 50_000L
-        private const val MAX_APK_BYTES = 20_000_000L
         @Volatile private var downloading = false
     }
 
@@ -477,7 +739,9 @@ class UpdateDownloadService : Service() {
         downloading = true
         Thread {
             try {
-                val file = downloadAndVerify(version)
+                val file = UpdateCheck.downloadAndVerify(
+                    this, version
+                ) { pct -> showProgress(version, pct) }
                 if (file == null) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     UpdateCheck.notifyStatus(
@@ -489,7 +753,7 @@ class UpdateDownloadService : Service() {
                     )
                 } else {
                     showProgress(version, 100, "Opening installer…")
-                    val ok = install(file, version)
+                    val ok = UpdateCheck.install(this, file, version)
                     stopForeground(STOP_FOREGROUND_DETACH)
                     if (!ok) {
                         UpdateCheck.notifyStatus(
@@ -560,117 +824,6 @@ class UpdateDownloadService : Service() {
         } catch (_: Exception) { /* progress is best-effort */ }
     }
 
-    /** Verified APK file, or null. Reuses an already-verified file. */
-    private fun downloadAndVerify(version: String): File? {
-        val dir = File(cacheDir, "updates").apply { mkdirs() }
-        val target = File(dir, "HalkaBoard-$version.apk")
-        if (target.exists() && verify(target, version)) {
-            showProgress(version, 100)
-            return target
-        }
-        target.delete()
-        val partial = File(dir, "HalkaBoard-$version.apk.part")
-        partial.delete()
-        var conn: HttpURLConnection? = null
-        try {
-            conn = (URL(UpdateCheck.apkUrl(version)).openConnection()
-                as HttpURLConnection).apply {
-                connectTimeout = 10000
-                readTimeout = 30000
-                setRequestProperty("User-Agent", "HalkaBoard")
-            }
-            if (conn.responseCode != 200) return null
-            val expected = conn.contentLengthLong
-            if (expected > MAX_APK_BYTES) return null
-            var total = 0L
-            var lastPct = -1
-            var lastAt = 0L
-            conn.inputStream.use { input ->
-                partial.outputStream().use { out ->
-                    val buf = ByteArray(32 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        total += n
-                        if (total > MAX_APK_BYTES) return null
-                        out.write(buf, 0, n)
-                        if (expected > 0) {
-                            val pct = (total * 100 / expected).toInt()
-                            val now = System.currentTimeMillis()
-                            if (pct != lastPct && now - lastAt >= 300) {
-                                lastPct = pct
-                                lastAt = now
-                                showProgress(version, pct)
-                            }
-                        }
-                    }
-                }
-            }
-            if (total < MIN_APK_BYTES) return null
-            if (expected > 0 && total != expected) return null
-            if (!verify(partial, version)) return null
-            if (!partial.renameTo(target)) return null
-            showProgress(version, 100)
-            return target
-        } catch (_: Exception) {
-            return null
-        } finally {
-            conn?.disconnect()
-            partial.delete()
-        }
-    }
-
-    private fun verify(file: File, version: String): Boolean {
-        return try {
-            if (file.length() < MIN_APK_BYTES ||
-                file.length() > MAX_APK_BYTES
-            ) return false
-            FileInputStream(file).use { fis ->
-                if (fis.read() != 'P'.code || fis.read() != 'K'.code) {
-                    return false
-                }
-            }
-            @Suppress("DEPRECATION")
-            val info = packageManager.getPackageArchiveInfo(
-                file.absolutePath, 0
-            ) ?: return false
-            info.packageName == packageName &&
-                info.versionName == version &&
-                UpdateCheck.isNewer(
-                    info.versionName, UpdateCheck.currentVersion(this)
-                )
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun install(file: File, version: String): Boolean {
-        return try {
-            val installer = packageManager.packageInstaller
-            val params = PackageInstaller.SessionParams(
-                PackageInstaller.SessionParams.MODE_FULL_INSTALL
-            ).apply { setAppPackageName(packageName) }
-            val sessionId = installer.createSession(params)
-            installer.openSession(sessionId).use { session ->
-                session.openWrite("apk", 0, file.length()).use { out ->
-                    FileInputStream(file).use { it.copyTo(out) }
-                    session.fsync(out)
-                }
-                val statusIntent = Intent(this, UpdateReceiver::class.java)
-                    .setAction(UpdateCheck.ACTION_INSTALL_STATUS)
-                    .putExtra(UpdateCheck.EXTRA_VERSION, version)
-                val pending = PendingIntent.getBroadcast(
-                    this, sessionId, statusIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or
-                        PendingIntent.FLAG_MUTABLE
-                )
-                session.commit(pending.intentSender)
-            }
-            true
-        } catch (_: Exception) {
-            false
-        }
-    }
 }
 
 /**
