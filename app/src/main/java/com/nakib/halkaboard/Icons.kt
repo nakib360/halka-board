@@ -193,6 +193,9 @@ object Icons {
      */
     fun drawNumberPadFilled(canvas: Canvas, cx: Float, cy: Float,
                             size: Float, color: Int, cutout: Int) {
+        // Slightly smaller than the other toolbar icons: the wide box
+        // otherwise looks bigger than its neighbours (user request).
+        val size = size * 0.84f
         val w = size * 1.32f
         val h = size * 0.94f
         boxRect.set(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
@@ -216,6 +219,7 @@ object Icons {
      * weight as the Lucide icons, never bold, no label.
      */
     fun drawNumberPad(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
+        val size = size * 0.84f // match filled icon's smaller optical size
         val w = size * 1.32f
         val h = size * 0.94f
         boxRect.set(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
