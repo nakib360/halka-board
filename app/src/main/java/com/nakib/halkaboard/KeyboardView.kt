@@ -798,7 +798,7 @@ class KeyboardView(context: Context) : View(context) {
         // Keys that never edit text (see fireKey interleave marking).
         val NON_EDITING_ACTIONS = setOf(
             "SHIFT", "SYM", "SYM2", "ABC", "EMOJI", "LANG", "PADLANG")
-        val NUMPAD_WEIGHTS = floatArrayOf(0.62f, 1f, 1f, 1f, 1f)
+        val NUMPAD_WEIGHTS = floatArrayOf(0.58f, 1f, 1f, 1f, 1f)
         val NUMBER_ROW: List<Key> = listOf(
             Key("1", "1", 1f, listOf("!")), Key("2", "2", 1f, listOf("@")),
             Key("3", "3", 1f, listOf("#")), Key("4", "4", 1f, listOf("$")),
@@ -880,27 +880,56 @@ class KeyboardView(context: Context) : View(context) {
                 listOf(Key("", "DEL", 1.5f)),
             bottomRowSlide("ABC", "ABC")
         )
-        // Calculator-style number pad (Ridmik-like): operators on the
-        // left, big digit grid, % / digit-script toggle / DEL / ENTER
-        // on the right. Digit labels resolve at draw time (EN/BN).
-        fun padDigit(d: String, alt: String) = Key(d, d, 1.4f, listOf(alt))
-        val NUMPAD_ROWS: List<List<Key>> = listOf(
-            listOf(Key("+", "+", 1.1f, listOf("=")), padDigit("1", "!"),
-                padDigit("2", "@"), padDigit("3", "#"), Key("%", "%", 1.3f)),
-            listOf(Key("-", "-", 1.1f, listOf("_")), padDigit("4", "$"),
-                padDigit("5", "%"), padDigit("6", "^"), Key("123", "PADLANG", 1.3f)),
-            listOf(Key("*", "*", 1.1f, listOf("/")), padDigit("7", "&"),
-                padDigit("8", "*"), padDigit("9", "("), Key("", "DEL", 1.3f)),
-            listOf(Key("ABC", "ABC", 1.1f),
-                Key(".", ".", 1.4f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
-                padDigit("0", ")"), Key("", "SPACE", 1.4f), Key("", "ENTER", 1.3f))
+        // Calculator-style number pad, studied against Ridmik and
+        // Gboard (2026-12-20): both use the same skeleton — a slim
+        // operator strip (+ - * /) down the left of a big 3-wide
+        // digit grid, a function column on the right, ABC at the
+        // bottom-left, and . 0 space enter along the bottom.
+        // Ridmik adds the other-script quick row on top and puts
+        // : % DEL enter on the right; Gboard puts % space DEL enter
+        // there and , !?# = . along the bottom. HalkaBoard keeps
+        // Ridmik's quick row and bottom row, with the digit-script
+        // toggle (123/১২৩) in Ridmik's colon slot (colon is the
+        // long-press of %), so BN/EN digits stay one tap away.
+        // Digit labels resolve at draw time (EN/BN).
+        fun padDigit(d: String, alt: String) = Key(d, d, 1.3f, listOf(alt))
+        // Left operator strip: 4 keys sharing the height of the
+        // 3 digit rows (layoutPad), like Ridmik/Gboard.
+        val PAD_OPS: List<Key> = listOf(
+            Key("+", "+", 1f, listOf("=")),
+            Key("-", "-", 1f, listOf("_")),
+            Key("*", "*", 1f, listOf("(")),
+            Key("/", "/", 1f, listOf(")"))
         )
+        val PAD_DIGIT_ROWS: List<List<Key>> = listOf(
+            listOf(padDigit("1", "!"), padDigit("2", "@"), padDigit("3", "#")),
+            listOf(padDigit("4", "$"), padDigit("5", "%"), padDigit("6", "^")),
+            listOf(padDigit("7", "&"), padDigit("8", "*"), padDigit("9", "("))
+        )
+        val PAD_RIGHT: List<Key> = listOf(
+            Key("123", "PADLANG", 1.2f),
+            Key("%", "%", 1.2f, listOf(":")),
+            Key("", "DEL", 1.2f)
+        )
+        val PAD_BOTTOM: List<Key> = listOf(
+            Key("ABC", "ABC", 1f),
+            Key(".", ".", 1.3f, listOf(",", "?", "!", ";", ":", "'", "\"", "-", "…")),
+            padDigit("0", ")"),
+            Key("", "SPACE", 1.3f),
+            Key("", "ENTER", 1.2f)
+        )
+        // Column weights (operator strip, 3 digit columns, function
+        // column): Ridmik/Gboard proportions — digits widest,
+        // operator strip slimmest.
+        val PAD_COL_WEIGHTS = floatArrayOf(1f, 1.3f, 1.3f, 1.3f, 1.2f)
         // Quick row above the pad: digits in the OTHER script
         // (action PADQ<d>), like Ridmik's Bangla row over English pad.
         val NUMPAD_QUICK: List<Key> = (1..9).map { Key(it.toString(), "PADQ$it") } +
             listOf(Key("0", "PADQ0"))
         // Prebuilt: currentRows() must not allocate a list per layout.
-        val NUMPAD_ALL_ROWS: List<List<Key>> = listOf(NUMPAD_QUICK) + NUMPAD_ROWS
+        // Placeholder rows for currentRows(); layoutPad() places the
+        // real pad geometry (operator strip spans 3 digit rows).
+        val NUMPAD_ALL_ROWS: List<List<Key>> = listOf(NUMPAD_QUICK) + PAD_DIGIT_ROWS
         val EMOJI_BOTTOM: List<List<Key>> = listOf(
             listOf(
                 Key("ABC", "ABC", 1.6f),
@@ -971,18 +1000,14 @@ class KeyboardView(context: Context) : View(context) {
         val panel = mode == KbMode.EMOJI || mode == KbMode.CLIPBOARD
         // Rows always fill exactly the main-keyboard height
         // (barH + totalRows()*rowH). Pad: quick row is shorter
-        // (0.62 weight) so the 4 digit rows stay roomy inside the
+        // (0.58 weight) so the 4 digit rows stay roomy inside the
         // same total; other modes share the height equally.
         val availH = height - barH - gapV * 2
-        val rowWeights = if (mode == KbMode.NUMPAD) NUMPAD_WEIGHTS else null
+        if (mode == KbMode.NUMPAD) { layoutPad(availH); return }
         curRowH = if (panel) rowH else availH / rows.size
         var y = if (panel) height - rowH - gapV else barH + gapV
         for ((rowIdx, row) in rows.withIndex()) {
-            val thisRowH = when {
-                panel -> rowH
-                rowWeights != null -> availH * rowWeights[rowIdx] / rowWeights.sum()
-                else -> curRowH
-            }
+            val thisRowH = if (panel) rowH else curRowH
             var totalWeight = 0f
             for (k in row) totalWeight += k.weight
             // Pad rows span the full width; letter rows keep the
@@ -997,6 +1022,61 @@ class KeyboardView(context: Context) : View(context) {
             }
             y += thisRowH
         }
+    }
+
+    /**
+     * Number pad geometry (Ridmik/Gboard skeleton): quick row on
+     * top (shorter), then a 5-column grid — slim operator strip
+     * (+ - * / sharing the 3 digit rows' height), big digit grid,
+     * function column (script toggle / % / DEL) — and the bottom
+     * row ABC . 0 space enter. Total height is exactly the main
+     * keyboard height, same as every other page.
+     */
+    private fun layoutPad(availH: Float) {
+        val unitH = availH / NUMPAD_WEIGHTS.sum()
+        curRowH = unitH
+        val quickH = unitH * NUMPAD_WEIGHTS[0]
+        val digitRowH = unitH
+        var colTotal = 0f
+        for (w in PAD_COL_WEIGHTS) colTotal += w
+        val unitW = (width - gapH * 2) / colTotal
+        // column x offsets
+        val colX = FloatArray(PAD_COL_WEIGHTS.size + 1)
+        colX[0] = gapH
+        for (i in PAD_COL_WEIGHTS.indices)
+            colX[i + 1] = colX[i] + unitW * PAD_COL_WEIGHTS[i]
+
+        fun place(key: Key, l: Float, t: Float, r: Float, b: Float) {
+            placed.add(Placed(key, RectF(
+                l + gapH / 2, t + gapV / 2, r - gapH / 2, b - gapV / 2)))
+        }
+
+        var y = barH + gapV
+        // quick row: other-script digits, 10 equal cells
+        val quickW = (width - gapH * 2) / NUMPAD_QUICK.size
+        for ((i, key) in NUMPAD_QUICK.withIndex()) {
+            val x = gapH + quickW * i
+            place(key, x, y, x + quickW, y + quickH)
+        }
+        y += quickH
+        val gridTop = y
+        // operator strip: 4 keys over the 3 digit rows
+        val opH = digitRowH * 3 / PAD_OPS.size
+        for ((i, key) in PAD_OPS.withIndex()) {
+            val t = gridTop + opH * i
+            place(key, colX[0], t, colX[1], t + opH)
+        }
+        // digit grid + function column
+        for (r in 0 until 3) {
+            val t = gridTop + digitRowH * r
+            for (c in 0 until 3)
+                place(PAD_DIGIT_ROWS[r][c], colX[c + 1], t, colX[c + 2], t + digitRowH)
+            place(PAD_RIGHT[r], colX[4], t, colX[5], t + digitRowH)
+        }
+        // bottom row: ABC . 0 space enter, same column grid
+        val by = gridTop + digitRowH * 3
+        for ((i, key) in PAD_BOTTOM.withIndex())
+            place(key, colX[i], by, colX[i + 1], by + digitRowH)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -1133,25 +1213,35 @@ class KeyboardView(context: Context) : View(context) {
             // colour; only real functional keys (multi-letter actions
             // such as SHIFT/DEL/SYM/LANG) get the special colour.
             action.isEmpty() || action.startsWith("PADQ") -> keyPaint
+            // Number pad (Ridmik/Gboard): digits are the light keys,
+            // everything else — operators, %, dot, space, ABC,
+            // toggle, DEL — is a darker function key. Quick-row
+            // digits stay light like the grid.
+            mode == KbMode.NUMPAD &&
+                !(action.length == 1 && action[0].isDigit()) -> specialPaint
             action.length > 1 -> specialPaint
             else -> keyPaint
         }
+        // Pad keys use a tighter corner than letter keys, matching
+        // the squarer Ridmik/Gboard pad cells.
+        val keyCorner = if (mode == KbMode.NUMPAD)
+            minOf(corner, 7f * density) else corner
         // press: key scales down a hair; release: highlight fades out
         val pressP = pressStart[p]?.let { animProgress(it, 120) } ?: 1f
         val inset = if (pressedKeys.contains(p)) (1f - pressP) * 1.5f * density + 1f * density else 0f
         val r = p.rect
         if (inset > 0f) {
             canvas.drawRoundRect(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset,
-                corner, corner, paint)
+                keyCorner, keyCorner, paint)
         } else {
-            canvas.drawRoundRect(r, corner, corner, paint)
+            canvas.drawRoundRect(r, keyCorner, keyCorner, paint)
             val rel = releaseStart[p]
             if (rel != null) {
                 val rp = animProgress(rel, 160)
                 if (rp < 1f) {
                     val prevAlpha = keyPressPaint.alpha
                     keyPressPaint.alpha = (prevAlpha * (1f - rp)).toInt()
-                    canvas.drawRoundRect(r, corner, corner, keyPressPaint)
+                    canvas.drawRoundRect(r, keyCorner, keyCorner, keyPressPaint)
                     keyPressPaint.alpha = prevAlpha
                 } else releaseStart.remove(p) // expired: don't retain (M2)
             }
@@ -1162,7 +1252,7 @@ class KeyboardView(context: Context) : View(context) {
             if (sp < 1f && shiftState == 0) {
                 val prevAlpha = accentPaint.alpha
                 accentPaint.alpha = (prevAlpha * (1f - sp) * 200 / 255).toInt()
-                canvas.drawRoundRect(r, corner, corner, accentPaint)
+                canvas.drawRoundRect(r, keyCorner, keyCorner, accentPaint)
                 accentPaint.alpha = prevAlpha
             }
         }
@@ -1218,7 +1308,15 @@ class KeyboardView(context: Context) : View(context) {
         val tp = if (label.length > 2 && action != "SPACE") smallTextPaint else textPaint
         val oldColor = tp.color
         val oldSize = tp.textSize
-        if (mode == KbMode.NUMPAD && label.length == 1) tp.textSize = oldSize * 1.35f
+        if (mode == KbMode.NUMPAD && label.length == 1) {
+            // Ridmik/Gboard pad hierarchy: big digits, medium
+            // operators, smaller quick-row digits.
+            tp.textSize = oldSize * when {
+                action.startsWith("PADQ") -> 0.9f
+                action[0].isDigit() || (label[0] in '০'..'৯') -> 1.45f
+                else -> 1.15f
+            }
+        }
         // Spacebar label (English/অভ্র) sits smaller than letter
         // labels: it names the mode, it is not typed text. The
         // ‹ › hints share the size; oldSize is restored below.
@@ -1362,12 +1460,15 @@ class KeyboardView(context: Context) : View(context) {
             }
             val active = item.id == "NUMPAD" && mode == KbMode.NUMPAD
             val color = fadeColor(if (active) accentColor else theme.text)
-            // icons only, centred in the bar; number pad is the
-            // written "123" digits icon, not a hash
+            // icons only, centred in the bar; filled style at the
+            // user's direction (2026-12-20), slim/normal weight —
+            // same size and positions as the old thin outlines.
+            // Number pad is the written "123" digits icon, not a hash.
             if (item.id == "NUMPAD") {
-                Icons.drawNumberPad(canvas, cx, barH / 2f, 23f * density, color)
+                Icons.drawNumberPadFilled(canvas, cx, barH / 2f, 23f * density,
+                    color, fadeColor(theme.bg))
             } else {
-                Icons.draw(canvas, item.icon, cx, barH / 2f, 23f * density, color)
+                Icons.drawFilled(canvas, item.icon, cx, barH / 2f, 23f * density, color)
             }
         }
     }

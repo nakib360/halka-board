@@ -103,6 +103,108 @@ object Icons {
         canvas.restore()
     }
 
+    // ---- filled toolbar icons (user direction 2026-12-20: filled,
+    // but NOT bold) ----
+    // Solid silhouettes drawn at the same 24-unit box and visual size
+    // as the thin Lucide outlines above: shapes stay slim (no thick
+    // strokes, no oversized glyphs), detail comes from cut-outs
+    // (even-odd subpaths) instead of heavy outlines. Only the
+    // toolbar bar uses these; keyboard functional icons (shift,
+    // backspace, enter) keep the thin outline style.
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val fillPath = Path().apply { fillType = Path.FillType.EVEN_ODD }
+    private val tmpRect = RectF()
+
+    private fun rr(l: Float, t: Float, r: Float, b: Float, rad: Float) {
+        tmpRect.set(l, t, r, b)
+        fillPath.addRoundRect(tmpRect, rad, rad, Path.Direction.CW)
+    }
+
+    private fun circle(cx: Float, cy: Float, r: Float) =
+        fillPath.addCircle(cx, cy, r, Path.Direction.CW)
+
+    /**
+     * Filled variant of a toolbar icon, centred at (cx, cy), same
+     * [size] box as [draw]. Unknown icons fall back to outline.
+     */
+    fun drawFilled(canvas: Canvas, icon: KbIcon, cx: Float, cy: Float,
+                   size: Float, color: Int) {
+        fillPath.reset()
+        fillPath.fillType = Path.FillType.EVEN_ODD
+        when (icon) {
+            KbIcon.CLIPBOARD -> {
+                rr(5f, 3.5f, 19f, 21.5f, 2.5f)          // board
+                rr(9f, 1.8f, 15f, 6.2f, 1.6f)           // clip (merges)
+                rr(8.2f, 10f, 15.8f, 11.7f, 0.85f)      // cut-out lines
+                rr(8.2f, 13.6f, 15.8f, 15.3f, 0.85f)
+                rr(8.2f, 17.2f, 13.4f, 18.9f, 0.85f)
+                rr(10.6f, 3.4f, 13.4f, 4.7f, 0.65f)     // clip hole
+            }
+            KbIcon.SETTINGS -> {
+                // sliders: slim bars + solid knobs with centre holes
+                rr(3f, 5.1f, 21f, 6.9f, 0.9f)
+                rr(3f, 11.1f, 21f, 12.9f, 0.9f)
+                rr(3f, 17.1f, 21f, 18.9f, 0.9f)
+                circle(15.5f, 6f, 2.9f); circle(15.5f, 6f, 1.15f)
+                circle(8.5f, 12f, 2.9f); circle(8.5f, 12f, 1.15f)
+                circle(17f, 18f, 2.9f); circle(17f, 18f, 1.15f)
+            }
+            KbIcon.THEME -> {
+                circle(12f, 12f, 9.3f)
+                // cut the left half back out (contrast), slim ring left
+                fillPath.addArc(RectF(3.9f, 3.9f, 20.1f, 20.1f), 90f, 180f)
+                fillPath.close()
+            }
+            KbIcon.EMOJI -> {
+                circle(12f, 12f, 9.3f)
+                circle(8.7f, 10f, 1.25f)                // eyes
+                circle(15.3f, 10f, 1.25f)
+                // smile cut-out: arc band
+                fillPath.addArc(RectF(7.2f, 8.6f, 16.8f, 18.2f), 25f, 130f)
+                fillPath.arcTo(RectF(8.7f, 9.9f, 15.3f, 16.5f), 155f, -130f, false)
+                fillPath.close()
+            }
+            KbIcon.MIC -> {
+                rr(9f, 2.2f, 15f, 13.5f, 3f)            // capsule
+                // cradle arc as a slim band
+                fillPath.addArc(RectF(4.8f, 5.5f, 19.2f, 19.9f), 0f, 180f)
+                fillPath.arcTo(RectF(7f, 7.7f, 17f, 17.7f), 180f, -180f, false)
+                fillPath.close()
+                rr(11.1f, 18.6f, 12.9f, 21.2f, 0.6f)    // stem
+                rr(8.2f, 20.6f, 15.8f, 22.2f, 0.8f)     // base
+            }
+            else -> { draw(canvas, icon, cx, cy, size, color); return }
+        }
+        fill.color = color
+        canvas.save()
+        canvas.translate(cx - size / 2f, cy - size / 2f)
+        val s = size / 24f
+        canvas.scale(s, s)
+        canvas.drawPath(fillPath, fill)
+        canvas.restore()
+    }
+
+    /**
+     * Filled number-pad toolbar icon: solid rounded box with "123"
+     * knocked out in [cutout] (the bar background), same slim size
+     * as the outline version — filled, not bold.
+     */
+    fun drawNumberPadFilled(canvas: Canvas, cx: Float, cy: Float,
+                            size: Float, color: Int, cutout: Int) {
+        val w = size * 1.32f
+        val h = size * 0.94f
+        boxRect.set(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
+        fill.color = color
+        canvas.drawRoundRect(boxRect, size * 0.24f, size * 0.24f, fill)
+        digitsPaint.color = cutout
+        digitsPaint.textSize = size * 0.54f
+        digitsPaint.letterSpacing = 0.02f
+        val ty = cy - (digitsPaint.descent() + digitsPaint.ascent()) / 2f
+        canvas.drawText("123", cx, ty, digitsPaint)
+    }
+
     private val digitsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
     }
