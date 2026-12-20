@@ -38,7 +38,7 @@ data class KbSettings(
     // wider spacebar; spacebar swipe switches language instead of
     // moving the cursor).
     val langSwitchSlide: Boolean = false,
-    val appBangla: Boolean = true, // app UI language: true = Bangla, false = English
+    val appBangla: Boolean = false, // app UI language: false = English (default), true = Bangla
     // GitHub Release update check: on by default, user can turn it
     // off in Settings -> Updates. When off, the app makes no network
     // requests at all.
@@ -117,7 +117,9 @@ data class KbSettings(
                 accentOverride = p.safeInt("accent", 0, bad),
                 // Absent key (fresh install / reset) = EN/BN button.
                 langSwitchSlide = p.safeBoolean("lang_switch_slide", false, bad),
-                appBangla = p.safeBoolean("app_bangla", true, bad),
+                // Absent key (fresh install) = English selected by
+                // default; a saved choice is preserved.
+                appBangla = p.safeBoolean("app_bangla", false, bad),
                 updateCheckOn = p.safeBoolean("update_check_on", true, bad)
             )
             if (bad.isNotEmpty()) {
@@ -174,7 +176,7 @@ data class KbSettings(
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             // Wrong-typed values are dropped, not preserved or crashed on.
             val recent = p.safeString("recent_emoji")
-            val bangla = try { p.getBoolean("app_bangla", true) } catch (_: Exception) { true }
+            val bangla = try { p.getBoolean("app_bangla", false) } catch (_: Exception) { false }
             // Clipboard history is NOT preserved across a reset: reset
             // returns clipboard history to its opt-in default (off),
             // so the stored copies go with it. The language-switch

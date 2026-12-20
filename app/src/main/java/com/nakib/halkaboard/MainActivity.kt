@@ -115,7 +115,7 @@ class MainActivity : Activity() {
         buildFeaturesSection(content)
         buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.2.5", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.2.6", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -406,9 +406,14 @@ class MainActivity : Activity() {
             setPadding(0, 2.dp(), 0, 0)
         })
         row.addView(titles, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        // Language toggle: EN | বাংলা segmented pill
+        // Language toggle: EN | বাংলা segmented pill. Both segments
+        // are the same fixed size (wrap-content made them uneven and
+        // the Bangla baseline sat lower), text centred with font
+        // padding off so EN and বাংলা share one optical centre line.
+        // Selection only changes colour, never size or position.
         val langToggle = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = rounded(surface, 999, hairline)
             setPadding(3.dp(), 3.dp(), 3.dp(), 3.dp())
         }
@@ -416,8 +421,8 @@ class MainActivity : Activity() {
             val selected = current.appBangla == bangla
             langToggle.addView(text(label, 12f, if (selected) accentInk else textSecondary, medium = true).apply {
                 gravity = Gravity.CENTER
+                includeFontPadding = false
                 if (selected) background = rounded(accent, 999)
-                setPadding(12.dp(), 5.dp(), 12.dp(), 5.dp())
                 isClickable = true
                 setOnClickListener {
                     if (current.appBangla != bangla) {
@@ -426,7 +431,7 @@ class MainActivity : Activity() {
                         recreate()
                     }
                 }
-            })
+            }, LinearLayout.LayoutParams(56.dp(), 30.dp()))
         }
         row.addView(langToggle)
         return row
@@ -901,7 +906,7 @@ class MainActivity : Activity() {
         card.addView(divider())
         val checkNow = rowHeader(
             IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
-            tr("Current version: 1.2.5", "বর্তমান version: 1.2.5"),
+            tr("Current version: 1.2.6", "বর্তমান version: 1.2.6"),
             trailing = ChevronView()
         )
         checkNow.isClickable = true
