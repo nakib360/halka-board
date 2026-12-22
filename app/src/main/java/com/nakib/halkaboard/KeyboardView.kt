@@ -3,6 +3,9 @@ package com.nakib.halkaboard
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Shader
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
@@ -226,6 +229,31 @@ class KeyboardView(context: Context) : View(context) {
     private val popupPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF3A3E47.toInt() }
     private val popupSelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF5A6270.toInt() }
     private val dividerPaint = Paint().apply { color = 0xFF2B2D33.toInt(); strokeWidth = density }
+    // ---- Liquid Glass surfaces (Glass theme only) ----
+    // Frosted translucent gradient + specular top highlight +
+    // hairline border + soft shadow, all plain Canvas: an IME
+    // cannot backdrop-blur the app behind it on Android 10/11
+    // (RenderEffect is API 31+ and the IME never sees the app's
+    // pixels), so translucency/highlight carry the glass look.
+    // Gradients are unit-height shaders repositioned per key with
+    // one reused Matrix: zero allocation in onDraw, no blur loop,
+    // typing cost is a few extra round-rects per key.
+    private val glassBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glassKeyPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glassSpecialPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glassPressPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glassPopupPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val glassShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x38000000
+    }
+    private val glassBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; color = 0x59FFFFFF
+    }
+    private val glassHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND
+        color = 0xB3FFFFFF.toInt()
+    }
+    private val glassMatrix = Matrix()
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE; textAlign = Paint.Align.CENTER; textSize = 20f * density
     }
@@ -267,6 +295,9 @@ class KeyboardView(context: Context) : View(context) {
     private val fadePaints = arrayOf(
         bgPaint, keyPaint, keyPressPaint, specialPaint, accentPaint,
         popupPaint, popupSelPaint, dividerPaint, textPaint,
+        glassBgPaint, glassKeyPaint, glassSpecialPaint, glassPressPaint,
+        glassPopupPaint, glassShadowPaint, glassBorderPaint,
+        glassHighlightPaint,
         smallTextPaint, barTextPaint, glyphPaint, emojiPaint,
         previewPaint, previewTextPaint
     )
@@ -736,6 +767,25 @@ class KeyboardView(context: Context) : View(context) {
         popupSelPaint.color = withAlpha(theme.press, maxOf(s.keyAlphaPct, 85))
         previewPaint.color = popupPaint.color
         dividerPaint.color = theme.key
+        if (theme.glass) {
+            fun glassShader(top: Int, bottom: Int, pct: Int): LinearGradient =
+                LinearGradient(0f, 0f, 0f, 1f,
+                    withAlpha(top, pct), withAlpha(bottom, pct),
+                    Shader.TileMode.CLAMP)
+            // Frosted, not clear: enough opacity that the keyboard
+            // reads clearly and whatever is behind it is only a
+            // faint tint (never legible), like iOS Liquid Glass.
+            // body: smoky frosted, lighter at the top edge
+            glassBgPaint.shader = glassShader(0xF72E333D.toInt(), 0xF020242B.toInt(), s.bgAlphaPct)
+            // keys: frosted white, bright sheen fading down
+            glassKeyPaint.shader = glassShader(0x8CFFFFFF.toInt(), 0x66FFFFFF, s.keyAlphaPct)
+            glassSpecialPaint.shader = glassShader(0x59FFFFFF, 0x40FFFFFF, s.keyAlphaPct)
+            glassPressPaint.shader = glassShader(0xB3FFFFFF.toInt(), 0x8CFFFFFF.toInt(), s.keyAlphaPct)
+            glassPopupPaint.shader = glassShader(0xF73A404B.toInt(), 0xF22A2E36.toInt(),
+                maxOf(s.keyAlphaPct, 85))
+            glassBorderPaint.strokeWidth = 1f * density
+            glassHighlightPaint.strokeWidth = 1.3f * density
+        }
         textPaint.color = theme.text
         textPaint.textSize = 20f * density * s.textPct / 100f
         smallTextPaint.color = theme.text
@@ -1107,8 +1157,22 @@ class KeyboardView(context: Context) : View(context) {
 
     private fun drawContent(canvas: Canvas) {
         // Background only where dirty; it never fades/slides.
-        canvas.drawRect(clipBounds.left.toFloat(), clipBounds.top.toFloat(),
-            clipBounds.right.toFloat(), clipBounds.bottom.toFloat(), bgPaint)
+        if (theme.glass) {
+            // translucent smoky glass body + bright top edge line,
+            // so content behind the keyboard tints through
+            glassMatrix.reset()
+            glassMatrix.setScale(1f, height.toFloat())
+            glassBgPaint.shader?.setLocalMatrix(glassMatrix)
+            canvas.drawRect(clipBounds.left.toFloat(), clipBounds.top.toFloat(),
+                clipBounds.right.toFloat(), clipBounds.bottom.toFloat(), glassBgPaint)
+            if (clipBounds.top <= 1) {
+                canvas.drawLine(0f, 0.8f * density, width.toFloat(),
+                    0.8f * density, glassHighlightPaint)
+            }
+        } else {
+            canvas.drawRect(clipBounds.left.toFloat(), clipBounds.top.toFloat(),
+                clipBounds.right.toFloat(), clipBounds.bottom.toFloat(), bgPaint)
+        }
         // Mode switch: content slides up a touch and fades in (180ms).
         // The fade scales paint alphas directly — no full-size
         // saveLayerAlpha layer on a 2 GB device (M7).
@@ -1153,8 +1217,15 @@ class KeyboardView(context: Context) : View(context) {
             canvas.scale(0.85f + 0.15f * popP, 0.85f + 0.15f * popP, cx, cy)
             for (idx in 0 until altPopup.size) {
                 val p = altPopup[idx]
-                canvas.drawRoundRect(p.rect, corner, corner,
-                    if (idx == altSelected) popupSelPaint else popupPaint)
+                if (theme.glass) {
+                    drawGlassSurface(canvas, p.rect.left, p.rect.top,
+                        p.rect.right, p.rect.bottom,
+                        maxOf(corner, 12f * density),
+                        if (idx == altSelected) glassPressPaint else glassPopupPaint)
+                } else {
+                    canvas.drawRoundRect(p.rect, corner, corner,
+                        if (idx == altSelected) popupSelPaint else popupPaint)
+                }
                 textPaint.color = theme.text
                 val ty = p.rect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2
                 canvas.drawText(p.key.label, p.rect.centerX(), ty, textPaint)
@@ -1172,7 +1243,16 @@ class KeyboardView(context: Context) : View(context) {
             val prevTextAlpha = previewTextPaint.alpha
             previewPaint.alpha = prevBgAlpha * (120 + 135 * pp).toInt() / 255
             previewTextPaint.alpha = prevTextAlpha * (120 + 135 * pp).toInt() / 255
-            canvas.drawRoundRect(previewRect, corner * 1.4f, corner * 1.4f, previewPaint)
+            if (theme.glass) {
+                val prevGlassAlpha = glassPopupPaint.alpha
+                glassPopupPaint.alpha = prevGlassAlpha * (120 + 135 * pp).toInt() / 255
+                drawGlassSurface(canvas, previewRect.left, previewRect.top,
+                    previewRect.right, previewRect.bottom,
+                    maxOf(corner * 1.4f, 16f * density), glassPopupPaint)
+                glassPopupPaint.alpha = prevGlassAlpha
+            } else {
+                canvas.drawRoundRect(previewRect, corner * 1.4f, corner * 1.4f, previewPaint)
+            }
             val ty = cy - (previewTextPaint.descent() + previewTextPaint.ascent()) / 2
             canvas.drawText(previewText!!, cx, ty, previewTextPaint)
             previewPaint.alpha = prevBgAlpha; previewTextPaint.alpha = prevTextAlpha
@@ -1191,13 +1271,43 @@ class KeyboardView(context: Context) : View(context) {
         val last = tonePopup.last().rect
         pillRect.set(first.left - 4f * density, first.top - 4f * density,
             last.right + 4f * density, last.bottom + 4f * density)
-        canvas.drawRoundRect(pillRect, corner, corner, popupPaint)
+        if (theme.glass) {
+            drawGlassSurface(canvas, pillRect.left, pillRect.top,
+                pillRect.right, pillRect.bottom,
+                maxOf(corner, 12f * density), glassPopupPaint)
+        } else {
+            canvas.drawRoundRect(pillRect, corner, corner, popupPaint)
+        }
         val ty0 = -(emojiPaint.descent() + emojiPaint.ascent()) / 2
         for (idx in 0 until tonePopup.size) {
             val p = tonePopup[idx]
             if (idx == toneSelected) canvas.drawRoundRect(p.rect, corner, corner, popupSelPaint)
             canvas.drawText(p.key.label, p.rect.centerX(), p.rect.centerY() + ty0, emojiPaint)
         }
+    }
+
+    /**
+     * One Liquid Glass surface: soft shadow, frosted gradient
+     * fill, hairline border and a bright specular line along the
+     * top edge (the light-catching rim that reads as glass).
+     */
+    private fun drawGlassSurface(
+        canvas: Canvas, l: Float, t: Float, r: Float, b: Float,
+        rad: Float, fill: Paint
+    ) {
+        val sh = 1.4f * density
+        canvas.drawRoundRect(l, t + sh, r, b + sh, rad, rad, glassShadowPaint)
+        glassMatrix.reset()
+        glassMatrix.setScale(1f, b - t)
+        glassMatrix.postTranslate(0f, t)
+        fill.shader?.setLocalMatrix(glassMatrix)
+        canvas.drawRoundRect(l, t, r, b, rad, rad, fill)
+        val inset = 0.6f * density
+        canvas.drawRoundRect(l + inset, t + inset, r - inset, b - inset,
+            rad, rad, glassBorderPaint)
+        val hx = minOf(rad * 0.95f, (r - l) * 0.32f)
+        canvas.drawLine(l + hx, t + 1.1f * density,
+            r - hx, t + 1.1f * density, glassHighlightPaint)
     }
 
     private fun drawKey(canvas: Canvas, p: Placed) {
@@ -1223,14 +1333,40 @@ class KeyboardView(context: Context) : View(context) {
             else -> keyPaint
         }
         // Pad keys use a tighter corner than letter keys, matching
-        // the squarer Ridmik/Gboard pad cells.
-        val keyCorner = if (mode == KbMode.NUMPAD)
-            minOf(corner, 7f * density) else corner
+        // the squarer Ridmik/Gboard pad cells. Glass keys are
+        // rounder, like iOS Liquid Glass pills.
+        val keyCorner = when {
+            theme.glass && mode == KbMode.NUMPAD -> maxOf(corner, 11f * density)
+            theme.glass -> maxOf(corner, 14f * density)
+            mode == KbMode.NUMPAD -> minOf(corner, 7f * density)
+            else -> corner
+        }
         // press: key scales down a hair; release: highlight fades out
         val pressP = pressStart[p]?.let { animProgress(it, 120) } ?: 1f
         val inset = if (pressedKeys.contains(p)) (1f - pressP) * 1.5f * density + 1f * density else 0f
         val r = p.rect
-        if (inset > 0f) {
+        if (theme.glass) {
+            val fill = when (paint) {
+                keyPressPaint -> glassPressPaint
+                specialPaint -> glassSpecialPaint
+                accentPaint -> accentPaint // accent stays solid, gets rim+shadow
+                else -> glassKeyPaint
+            }
+            drawGlassSurface(canvas, r.left + inset, r.top + inset,
+                r.right - inset, r.bottom - inset, keyCorner, fill)
+            if (inset == 0f) {
+                val rel = releaseStart[p]
+                if (rel != null) {
+                    val rp = animProgress(rel, 160)
+                    if (rp < 1f) {
+                        val prevAlpha = glassPressPaint.alpha
+                        glassPressPaint.alpha = (prevAlpha * (1f - rp)).toInt()
+                        canvas.drawRoundRect(r, keyCorner, keyCorner, glassPressPaint)
+                        glassPressPaint.alpha = prevAlpha
+                    } else releaseStart.remove(p) // expired: don't retain (M2)
+                }
+            }
+        } else if (inset > 0f) {
             canvas.drawRoundRect(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset,
                 keyCorner, keyCorner, paint)
         } else {

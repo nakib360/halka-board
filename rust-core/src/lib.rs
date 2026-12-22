@@ -1519,10 +1519,16 @@ pub const THEMES: &[Theme] = &[
         ],
     },
     Theme {
+        // iOS Liquid Glass style: smoky translucent body, frosted
+        // white-alpha keys (the Kotlin side adds the vertical
+        // gradient, specular top highlight, hairline border and
+        // soft shadow that sell the glass). No backdrop blur is
+        // possible for an IME on Android 10/11, so translucency
+        // carries the effect.
         name: "Glass",
         colors: [
-            0xB3141519, 0xB32E3138, 0xCC4A4F59, 0xB3222429, 0xFFF5A623, 0xCC3A3E47, 0xFFF2F4F7,
-            0xFF9AA3B2,
+            0xF020242B, 0x73FFFFFF, 0x99FFFFFF, 0x4DFFFFFF, 0xFFF5A623, 0xF22C3038, 0xFFFFFFFF,
+            0xFFDDE3EC,
         ],
     },
 ];

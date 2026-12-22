@@ -192,7 +192,7 @@ data class KbSettings(
 }
 
 /** Theme colors from Rust: [bg, key, press, special, accent, popup, text, muted] */
-class KbTheme(colors: IntArray) {
+class KbTheme(colors: IntArray, val glass: Boolean = false) {
     val bg = colors[0]; val key = colors[1]; val press = colors[2]
     val special = colors[3]; val accent = colors[4]; val popup = colors[5]
     val text = colors[6]; val muted = colors[7]
@@ -217,7 +217,9 @@ class KbTheme(colors: IntArray) {
             val parsed = csv.split(',').mapNotNull {
                 runCatching { it.toLong(16).toInt() }.getOrNull()
             }
-            val theme = KbTheme(if (parsed.size == 8) parsed.toIntArray() else FALLBACK)
+            val theme = KbTheme(
+                if (parsed.size == 8) parsed.toIntArray() else FALLBACK,
+                glass = index == KbSettings.THEME_NAMES.lastIndex)
             cachedIndex = index
             cachedTheme = theme
             return theme

@@ -115,7 +115,7 @@ class MainActivity : Activity() {
         buildFeaturesSection(content)
         buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.2.6", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.2.7", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -906,7 +906,7 @@ class MainActivity : Activity() {
         card.addView(divider())
         val checkNow = rowHeader(
             IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
-            tr("Current version: 1.2.6", "বর্তমান version: 1.2.6"),
+            tr("Current version: 1.2.7", "বর্তমান version: 1.2.7"),
             trailing = ChevronView()
         )
         checkNow.isClickable = true
@@ -1456,8 +1456,21 @@ class MainActivity : Activity() {
                     }
                     val l = pad + col * (keyW + gap)
                     val t = pad + row * (keyH + gap)
+                    val kr = if (theme.glass) 5.dp().toFloat() else 3.dp().toFloat()
                     canvas.drawRoundRect(
-                        RectF(l, t, l + keyW, t + keyH), 3.dp().toFloat(), 3.dp().toFloat(), paint)
+                        RectF(l, t, l + keyW, t + keyH), kr, kr, paint)
+                    if (theme.glass && !isAccent) {
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = 1.dp().toFloat()
+                        paint.color = 0x59FFFFFF
+                        canvas.drawRoundRect(
+                            RectF(l + 0.5f, t + 0.5f, l + keyW - 0.5f, t + keyH - 0.5f),
+                            kr, kr, paint)
+                        paint.color = 0xB3FFFFFF.toInt()
+                        paint.strokeCap = Paint.Cap.ROUND
+                        canvas.drawLine(l + kr, t + 1.dp(), l + keyW - kr, t + 1.dp(), paint)
+                        paint.style = Paint.Style.FILL
+                    }
                 }
             }
         }
@@ -1555,7 +1568,24 @@ class MainActivity : Activity() {
                     labelScale: Float = 1f) {
                 paint.style = Paint.Style.FILL
                 paint.color = withAlpha(fill, s.keyAlphaPct)
-                canvas.drawRoundRect(RectF(l, top, l + kw, top + keyH), corner, corner, paint)
+                val kr = if (t.glass) maxOf(corner, 10.dp().toFloat()) else corner
+                if (t.glass) {
+                    paint.color = 0x38000000
+                    canvas.drawRoundRect(RectF(l, top + 1.dp(), l + kw, top + keyH + 1.dp()), kr, kr, paint)
+                    paint.color = withAlpha(fill, s.keyAlphaPct)
+                }
+                canvas.drawRoundRect(RectF(l, top, l + kw, top + keyH), kr, kr, paint)
+                if (t.glass) {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = 1.dp().toFloat()
+                    paint.color = 0x59FFFFFF
+                    canvas.drawRoundRect(
+                        RectF(l + 0.5f, top + 0.5f, l + kw - 0.5f, top + keyH - 0.5f), kr, kr, paint)
+                    paint.color = 0xB3FFFFFF.toInt()
+                    paint.strokeCap = Paint.Cap.ROUND
+                    canvas.drawLine(l + kr * 0.9f, top + 1.dp(), l + kw - kr * 0.9f, top + 1.dp(), paint)
+                    paint.style = Paint.Style.FILL
+                }
                 val cx = l + kw / 2f; val cy = top + keyH / 2f
                 if (icon != null) {
                     Icons.draw(canvas, icon, cx, cy, min(18.dp().toFloat(), keyH * 0.72f), labelColor)
