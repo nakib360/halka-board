@@ -115,7 +115,7 @@ class MainActivity : Activity() {
         buildFeaturesSection(content)
         buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.2.9", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.3.0", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -782,6 +782,36 @@ class MainActivity : Activity() {
         ) { current = current.copy(suggestionBarOn = it); persist() })
         card.addView(divider())
         card.addView(toggleRow(
+            IconKind.LIST, tr("Learn my words", "আমার শব্দ শিখবে"),
+            tr("Remembers words you type for better suggestions and next-word prediction. Only on this phone, never in password fields.",
+                "তুমি যেসব শব্দ লেখো মনে রেখে ভালো সাজেশন ও পরের শব্দের prediction দেবে। শুধু এই ফোনেই, পাসওয়ার্ড ফিল্ডে কখনো নয়।"),
+            current.learnWordsOn
+        ) { current = current.copy(learnWordsOn = it); persist() })
+        card.addView(divider())
+        val clearLearned = rowHeader(
+            IconKind.RESET, tr("Clear learned words", "শেখা শব্দ মুছে ফেলো"),
+            tr("Delete everything the keyboard learned from your typing", "টাইপিং থেকে কিবোর্ড যা শিখেছে সব মুছে ফেলো"),
+            titleColor = red, iconColor = red
+        )
+        clearLearned.isClickable = true
+        clearLearned.foreground = ripple(0)
+        clearLearned.setOnClickListener {
+            AlertDialog.Builder(this)
+                .setTitle(tr("Clear learned words?", "শেখা শব্দ মুছবে?"))
+                .setMessage(tr(
+                    "All learned words and predictions will be deleted from this phone.",
+                    "শেখা সব শব্দ ও prediction এই ফোন থেকে মুছে যাবে।"))
+                .setNegativeButton(tr("Cancel", "বাতিল"), null)
+                .setPositiveButton(tr("Clear", "মুছে ফেলো")) { _, _ ->
+                    RustCore.dictClearSafe()
+                    getSharedPreferences(KbSettings.PREFS, MODE_PRIVATE)
+                        .edit().remove("personal_dict").apply()
+                }
+                .show()
+        }
+        card.addView(clearLearned)
+        card.addView(divider())
+        card.addView(toggleRow(
             IconKind.TYPE, tr("Double-space period", "ডাবল-স্পেসে দাঁড়ি/পিরিয়ড"),
             tr("Double-space for period (। in Bangla)", "দুইবার স্পেসে দাঁড়ি/পিরিয়ড"), current.doubleSpacePeriodOn
         ) { current = current.copy(doubleSpacePeriodOn = it); persist() })
@@ -815,9 +845,60 @@ class MainActivity : Activity() {
             if (!on) KbSettings.clearClipHistory(this)
         })
         card.addView(divider())
+        // Auto-clear for unpinned clips (pinned never expire).
+        card.addView(rowHeader(
+            IconKind.CLIPBOARD, tr("Clipboard auto-clear", "ক্লিপবোর্ড অটো-মুছবে"),
+            tr("Unpinned copies delete themselves after this long. Pinned copies stay.",
+                "Pin করা ছাড়া বাকি কপি এই সময় পর নিজে মুছে যাবে। Pin করা থাকবে।"),
+            verticalPadding = 12
+        ))
+        val clipSegmented = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(surfaceAlt, 999, hairline)
+            setPadding(3.dp(), 3.dp(), 3.dp(), 3.dp())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = 16.dp(); rightMargin = 16.dp(); bottomMargin = 14.dp() }
+        }
+        val clipOptions = listOf(
+            0 to tr("Never", "কখনো না"),
+            1 to tr("1 hour", "১ ঘণ্টা"),
+            24 to tr("24 hours", "২৪ ঘণ্টা")
+        )
+        val clipOptionViews = mutableListOf<TextView>()
+        fun refreshClipOptions() {
+            clipOptions.forEachIndexed { idx, (hours, _) ->
+                val selected = current.clipAutoClearHours == hours
+                clipOptionViews[idx].setTextColor(if (selected) accentInk else textSecondary)
+                clipOptionViews[idx].background =
+                    if (selected) rounded(accent, 999) else null
+            }
+        }
+        for ((hours, label) in clipOptions) {
+            val option = text(label, 14f, textSecondary, medium = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(12.dp(), 9.dp(), 12.dp(), 9.dp())
+                isClickable = true
+                isFocusable = true
+                contentDescription = label
+                setOnClickListener {
+                    if (current.clipAutoClearHours != hours) {
+                        current = current.copy(clipAutoClearHours = hours)
+                        persist(); refreshClipOptions()
+                    }
+                }
+            }
+            clipOptionViews.add(option)
+            clipSegmented.addView(option, LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        refreshClipOptions()
+        card.addView(clipSegmented)
+        card.addView(divider())
         val clearClip = rowHeader(
             IconKind.RESET, tr("Clear clipboard history", "ক্লিপবোর্ড হিস্ট্রি মুছে ফেলো"),
-            tr("Delete all saved copies from this phone", "সংরক্ষিত সব কপি এই ফোন থেকে মুছে ফেলো"),
+            tr("Delete saved copies (pinned stay)", "সংরক্ষিত কপি মুছো (pin করা থাকবে)"),
             titleColor = red, iconColor = red
         )
         clearClip.isClickable = true
@@ -906,7 +987,7 @@ class MainActivity : Activity() {
         card.addView(divider())
         val checkNow = rowHeader(
             IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
-            tr("Current version: 1.2.9", "বর্তমান version: 1.2.9"),
+            tr("Current version: 1.3.0", "বর্তমান version: 1.3.0"),
             trailing = ChevronView()
         )
         checkNow.isClickable = true

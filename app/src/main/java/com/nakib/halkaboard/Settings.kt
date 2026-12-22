@@ -42,7 +42,11 @@ data class KbSettings(
     // GitHub Release update check: on by default, user can turn it
     // off in Settings -> Updates. When off, the app makes no network
     // requests at all.
-    val updateCheckOn: Boolean = true
+    val updateCheckOn: Boolean = true,
+    // Personal dictionary learning (on-device only, Rust core).
+    val learnWordsOn: Boolean = true,
+    // Clipboard auto-clear for unpinned items: 0 = never, else hours.
+    val clipAutoClearHours: Int = 24
 ) {
     companion object {
         const val PREFS = "halka"
@@ -120,7 +124,10 @@ data class KbSettings(
                 // Absent key (fresh install) = English selected by
                 // default; a saved choice is preserved.
                 appBangla = p.safeBoolean("app_bangla", false, bad),
-                updateCheckOn = p.safeBoolean("update_check_on", true, bad)
+                updateCheckOn = p.safeBoolean("update_check_on", true, bad),
+                learnWordsOn = p.safeBoolean("learn_words_on", true, bad),
+                clipAutoClearHours = p.safeInt("clip_auto_clear_hours", 24, bad)
+                    .let { if (it == 0 || it == 1 || it == 24) it else 24 }
             )
             if (bad.isNotEmpty()) {
                 try {
@@ -156,6 +163,8 @@ data class KbSettings(
                 .putBoolean("lang_switch_slide", s.langSwitchSlide)
                 .putBoolean("app_bangla", s.appBangla)
                 .putBoolean("update_check_on", s.updateCheckOn)
+                .putBoolean("learn_words_on", s.learnWordsOn)
+                .putInt("clip_auto_clear_hours", s.clipAutoClearHours)
                 .apply()
         }
 
@@ -176,6 +185,7 @@ data class KbSettings(
             val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             // Wrong-typed values are dropped, not preserved or crashed on.
             val recent = p.safeString("recent_emoji")
+            val learned = p.safeString("personal_dict")
             val bangla = try { p.getBoolean("app_bangla", false) } catch (_: Exception) { false }
             // Clipboard history is NOT preserved across a reset: reset
             // returns clipboard history to its opt-in default (off),
@@ -185,6 +195,7 @@ data class KbSettings(
             p.edit().clear().apply()
             val e = p.edit()
             if (recent != null) e.putString("recent_emoji", recent)
+            if (learned != null) e.putString("personal_dict", learned)
             e.putBoolean("app_bangla", bangla)
             e.apply()
         }

@@ -27,7 +27,7 @@ import kotlin.math.sqrt
 enum class KbIcon {
     EMOJI, SHIFT, BACKSPACE, ENTER, SEARCH, SEND, DONE, NEXT, PREV, GLOBE,
     RECENT, PERSON, PAW, FOOD, FLIGHT, SPORTS, OBJECTS, SYMBOLS, FLAG,
-    CLIPBOARD, SETTINGS, THEME, MIC, HASH, TRASH, CLOSE, COPY
+    CLIPBOARD, SETTINGS, THEME, MIC, HASH, TRASH, CLOSE, COPY, UNDO, PIN
 }
 
 object Icons {
@@ -69,6 +69,8 @@ object Icons {
         KbIcon.HASH to arrayOf("p:M4 9h16", "p:M4 15h16", "p:M10 3 8 21", "p:M16 3l-2 18"), // lucide:hash
         KbIcon.TRASH to arrayOf("p:M3 6h18", "p:M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6", "p:M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2", "p:M10 11v6", "p:M14 11v6"), // lucide:trash-2
         KbIcon.CLOSE to arrayOf("p:M18 6 6 18", "p:m6 6 12 12"), // lucide:x
+        KbIcon.UNDO to arrayOf("p:M9 14 4 9l5-5", "p:M4 9h10.5a5.5 5.5 0 0 1 0 11H11"), // lucide:undo-2
+        KbIcon.PIN to arrayOf("p:M12 17v5", "p:M9 3h6l1 7 3 3H5l3-3z"), // lucide:pin (simplified)
         KbIcon.COPY to arrayOf("p:M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2z", "p:M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"), // lucide:copy (rect x8 y8 w14 h14 rx2 as path)
     )
 
@@ -174,6 +176,30 @@ object Icons {
                 fillPath.close()
                 rr(11.1f, 18.6f, 12.9f, 21.2f, 0.6f)    // stem
                 rr(8.2f, 20.6f, 15.8f, 22.2f, 0.8f)     // base
+            }
+            KbIcon.UNDO -> {
+                // curved arrow: slim arc band + solid arrow head
+                fillPath.addArc(RectF(5.5f, 5f, 20.5f, 20f), -95f, 215f)
+                fillPath.arcTo(RectF(8.3f, 7.8f, 17.7f, 17.2f), 120f, -215f, false)
+                fillPath.close()
+                fillPath.moveTo(2.6f, 10.6f)   // arrow head
+                fillPath.lineTo(9.6f, 3.4f)
+                fillPath.lineTo(10.4f, 11.6f)
+                fillPath.close()
+            }
+            KbIcon.PIN -> {
+                // pushpin silhouette: head, collar, needle
+                rr(8.6f, 2.4f, 15.4f, 5.2f, 1.2f)
+                fillPath.moveTo(9.6f, 5.2f)
+                fillPath.lineTo(14.4f, 5.2f)
+                fillPath.lineTo(17.6f, 12.4f)
+                fillPath.lineTo(6.4f, 12.4f)
+                fillPath.close()
+                rr(5.6f, 12.4f, 18.4f, 14.8f, 1.1f)
+                fillPath.moveTo(11.1f, 14.8f)
+                fillPath.lineTo(12.9f, 14.8f)
+                fillPath.lineTo(12f, 21.8f)
+                fillPath.close()
             }
             else -> { draw(canvas, icon, cx, cy, size, color); return }
         }

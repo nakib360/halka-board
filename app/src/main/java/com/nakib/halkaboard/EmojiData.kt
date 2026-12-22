@@ -93,10 +93,22 @@ object EmojiData {
         return list
     }
 
+    // Flattened grid for search-result indices; built only when a
+    // search runs, dropped with the rest on panel close.
+    private var flatCache: List<String>? = null
+    fun allEmojis(): List<String> {
+        flatCache?.let { return it }
+        val list = ArrayList<String>(2018)
+        for (r in raw) list.addAll(r.split(' '))
+        flatCache = list
+        return list
+    }
+
     /** Drop every lazily built emoji structure (panel closed/hidden). */
     fun releaseAll() {
         releaseToneCache()
         cacheCategory = -1
         cacheList = null
+        flatCache = null
     }
 }

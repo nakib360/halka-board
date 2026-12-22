@@ -47,6 +47,9 @@ interface KeyListener {
     fun onClipboardPaste(text: String) {}
     fun onClipboardDelete(text: String) {}
     fun onClipboardClear() {}
+    fun onClipboardTogglePin(text: String) {}
+    /** Undo the last backspace deletion session. */
+    fun onUndoDelete() {}
     /** Hold C: copy the current selection. Hold V: paste clipboard. */
     fun onCopySelection() {}
     fun onPasteClipboard() {}
@@ -125,6 +128,7 @@ class KeyboardView(context: Context) : View(context) {
     private var enterAction: Int = EditorInfo.IME_ACTION_NONE
 
     private var suggestions: List<String> = emptyList()
+    private var undoAvailable = false
     private var composingPreview: String = ""
 
     // toolbar press feedback (index into toolbarItems(), -1 = none)
@@ -132,6 +136,7 @@ class KeyboardView(context: Context) : View(context) {
     private var toolbarPointerId = -1
     // clipboard panel state
     private var clipboardItems: List<String> = emptyList()
+    private var clipboardPinned: List<Boolean> = emptyList()
     // Flattened (newline -> space) copy for drawing, built once per
     // item-list change instead of per frame; dropped on dismiss so
     // it is not retained while the panel is closed (RAM).
@@ -141,6 +146,7 @@ class KeyboardView(context: Context) : View(context) {
     private var clipTouchActive = false
     private var clipPointerId = -1
     private var clipTouchStartY = 0f
+    private var clipTouchStartX = 0f
     private var clipScrollStart = 0f
     private var clipMoved = 0f
     private var clipPressedIndex = -1
@@ -328,6 +334,10 @@ class KeyboardView(context: Context) : View(context) {
     private var emojiVelocity = 0f // scroll px/sec for fling
     private var emojiLastMoveTime = 0L
     private var flingRunnable: Runnable? = null
+    // Emoji search: query typed on this keyboard, matching in Rust.
+    private var emojiSearchActive = false
+    private var emojiQuery = ""
+    private var emojiResults: List<String> = emptyList()
     private var tonePopup: List<Placed> = emptyList()
     private var toneSelected: Int = -1
     private var toneLongPress: Runnable? = null
@@ -498,6 +508,13 @@ class KeyboardView(context: Context) : View(context) {
         invalidate(0, 0, width, barH.toInt())
     }
 
+    /** Show/hide the undo affordance (toolbar icon + bar button). */
+    fun setUndoAvailable(available: Boolean) {
+        if (available == undoAvailable) return
+        undoAvailable = available
+        invalidate(0, 0, width, barH.toInt())
+    }
+
     fun setComposingPreview(text: String) {
         // Cap what we store/draw (see MAX_COMPOSING_CHARS): keep the
         // tail of an over-long word, marked with an ellipsis, so a
@@ -550,7 +567,9 @@ class KeyboardView(context: Context) : View(context) {
         if (spacePointerId < 0 || !spaceDeferred || spaceSlid ||
             spaceSwiped || spaceFlushed) return
         spaceFlushed = true
-        listener?.onSpace()
+        if (emojiSearchActive) {
+            if (emojiQuery.length < 32) { emojiQuery += " "; runEmojiSearch() }
+        } else listener?.onSpace()
     }
 
     /** Forget the deferred c/v letter without inserting it. */
@@ -695,6 +714,9 @@ class KeyboardView(context: Context) : View(context) {
         if (mode == KbMode.EMOJI && m != KbMode.EMOJI) EmojiData.releaseAll()
         mode = m
         if (m == KbMode.EMOJI) {
+            emojiSearchActive = false
+            emojiQuery = ""
+            emojiResults = emptyList()
             emojiScrollY = 0f
             stopFling()
             if (emojiCategory == 0 && recentEmojis.isEmpty()) emojiCategory = 1
@@ -710,9 +732,10 @@ class KeyboardView(context: Context) : View(context) {
         invalidate()
     }
 
-    /** Clipboard history pushed by the IME service (newest first). */
-    fun setClipboardItems(items: List<String>) {
+    /** Clipboard history pushed by the IME service (pinned first). */
+    fun setClipboardItems(items: List<String>, pinned: List<Boolean>) {
         clipboardItems = items
+        clipboardPinned = pinned
         clipDisplayDirty = true
         clipScrollY = clipScrollY.coerceIn(0f, maxClipScroll())
         if (mode == KbMode.CLIPBOARD) invalidate()
@@ -1019,7 +1042,12 @@ class KeyboardView(context: Context) : View(context) {
         // The pad has no EN/BN button in either system (its 123/১২৩
         // key toggles digit script only), so it is unchanged.
         KbMode.NUMPAD -> NUMPAD_ALL_ROWS
-        KbMode.EMOJI, KbMode.CLIPBOARD ->
+        KbMode.EMOJI ->
+            if (emojiSearchActive) {
+                if (settings.langSwitchSlide) ALPHA_ROWS_SLIDE else ALPHA_ROWS
+            } else if (settings.langSwitchSlide) EMOJI_BOTTOM_SLIDE
+            else EMOJI_BOTTOM
+        KbMode.CLIPBOARD ->
             if (settings.langSwitchSlide) EMOJI_BOTTOM_SLIDE else EMOJI_BOTTOM
     }
 
@@ -1047,15 +1075,24 @@ class KeyboardView(context: Context) : View(context) {
         // Alpha/symbols stretch to the same total height (number row
         // on = 5 rows) so switching pages never resizes the window.
         // Emoji/clipboard: bottom row at the very bottom, panel above.
-        val panel = mode == KbMode.EMOJI || mode == KbMode.CLIPBOARD
+        val panel = (mode == KbMode.EMOJI && !emojiSearchActive) ||
+            mode == KbMode.CLIPBOARD
         // Rows always fill exactly the main-keyboard height
         // (barH + totalRows()*rowH). Pad: quick row is shorter
         // (0.58 weight) so the 4 digit rows stay roomy inside the
         // same total; other modes share the height equally.
         val availH = height - barH - gapV * 2
         if (mode == KbMode.NUMPAD) { layoutPad(availH); return }
-        curRowH = if (panel) rowH else availH / rows.size
-        var y = if (panel) height - rowH - gapV else barH + gapV
+        curRowH = when {
+            panel -> rowH
+            emojiSearchActive -> (availH - emojiCellH() * 2) / rows.size
+            else -> availH / rows.size
+        }
+        var y = when {
+            panel -> height - rowH - gapV
+            emojiSearchActive -> barH + gapV + emojiCellH() * 2
+            else -> barH + gapV
+        }
         for ((rowIdx, row) in rows.withIndex()) {
             val thisRowH = if (panel) rowH else curRowH
             var totalWeight = 0f
@@ -1538,8 +1575,10 @@ class KeyboardView(context: Context) : View(context) {
             barTextPaint.isFakeBoldText = false
         } else if (suggestions.isNotEmpty()) {
             // Current typed word in the MIDDLE, suggestions on both sides.
+            // When undo is available its button reserves the right end.
             barTextPaint.textSize = 16f * density
-            val slotW = width / 3f
+            val availW = if (undoAvailable) width - 46f * density else width.toFloat()
+            val slotW = availW / 3f
             val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
             // slot -> suggestion index: left=1, center=0 (typed), right=2
             val slotIndex = SLOT_INDEX
@@ -1559,6 +1598,17 @@ class KeyboardView(context: Context) : View(context) {
             }
             barTextPaint.isFakeBoldText = false
         }
+        if (undoAvailable && mode != KbMode.EMOJI && mode != KbMode.CLIPBOARD &&
+            !toolbarVisible()) {
+            // Undo button at the bar's right end (also in toolbar
+            // when idle). Accent so it reads as an action, not a word.
+            val cx = width - 23f * density
+            scratchRect.set(cx - 17f * density, barH / 2 - 15f * density,
+                cx + 17f * density, barH / 2 + 15f * density)
+            canvas.drawRoundRect(scratchRect, corner, corner, keyPaint)
+            Icons.drawFilled(canvas, KbIcon.UNDO, cx, barH / 2,
+                20f * density, fadeColor(accentColor))
+        }
     }
 
     // ---- toolbar (idle state of the suggestion-bar area) ----
@@ -1575,9 +1625,24 @@ class KeyboardView(context: Context) : View(context) {
         ToolbarItem("MIC", KbIcon.MIC) // mic right after the 123 icon
     )
     private val toolbarNoClip = toolbarWithClip.drop(1)
+    // Undo sits before the 123 icon; mic stays right after 123.
+    private val toolbarWithClipUndo = listOf(
+        ToolbarItem("CLIP", KbIcon.CLIPBOARD),
+        ToolbarItem("SETTINGS", KbIcon.SETTINGS),
+        ToolbarItem("THEME", KbIcon.THEME),
+        ToolbarItem("EMOJI", KbIcon.EMOJI),
+        ToolbarItem("UNDO", KbIcon.UNDO),
+        ToolbarItem("NUMPAD", KbIcon.HASH),
+        ToolbarItem("MIC", KbIcon.MIC)
+    )
+    private val toolbarNoClipUndo = toolbarWithClipUndo.drop(1)
 
-    private fun toolbarItems(): List<ToolbarItem> =
-        if (settings.clipboardOn) toolbarWithClip else toolbarNoClip
+    private fun toolbarItems(): List<ToolbarItem> = when {
+        settings.clipboardOn && undoAvailable -> toolbarWithClipUndo
+        settings.clipboardOn -> toolbarWithClip
+        undoAvailable -> toolbarNoClipUndo
+        else -> toolbarNoClip
+    }
 
     private fun toolbarVisible(): Boolean =
         settings.toolbarOn && suggestions.isEmpty() && composingPreview.isEmpty() &&
@@ -1616,6 +1681,7 @@ class KeyboardView(context: Context) : View(context) {
             "SETTINGS" -> listener?.onOpenSettings()
             "THEME" -> listener?.onCycleTheme()
             "MIC" -> listener?.onVoiceInput()
+            "UNDO" -> listener?.onUndoDelete()
             "NUMPAD" -> setMode(if (mode == KbMode.NUMPAD) KbMode.ALPHA else KbMode.NUMPAD)
         }
     }
@@ -1684,7 +1750,7 @@ class KeyboardView(context: Context) : View(context) {
             barTextPaint.textSize = 15f * density
             barTextPaint.color = theme.text
             barTextPaint.textAlign = Paint.Align.LEFT
-            val maxW = rect.width() - 28f * density
+            val maxW = rect.width() - 76f * density
             val flat = clipDisplay[i]
             val count = barTextPaint.breakText(flat, true, maxW, null)
             val ty = rect.centerY() - (barTextPaint.descent() + barTextPaint.ascent()) / 2
@@ -1696,17 +1762,74 @@ class KeyboardView(context: Context) : View(context) {
                 canvas.drawText("…", tx + barTextPaint.measureText(flat, 0, count),
                     ty, barTextPaint)
             barTextPaint.textAlign = Paint.Align.CENTER
+            // Pin toggle at the row's right end: filled accent when
+            // pinned, muted outline when not.
+            val pinCx = rect.right - 26f * density
+            if (clipboardPinned.getOrElse(i) { false }) {
+                Icons.drawFilled(canvas, KbIcon.PIN, pinCx, rect.centerY(),
+                    19f * density, fadeColor(accentColor))
+            } else {
+                Icons.draw(canvas, KbIcon.PIN, pinCx, rect.centerY(),
+                    19f * density, fadeColor(theme.muted))
+            }
         }
         canvas.restore()
     }
 
     // ---- emoji panel ----
-    private fun currentEmojis(): List<String> =
-        if (emojiCategory == 0) recentEmojis else EmojiData.emojis(emojiCategory - 1)
+    private fun currentEmojis(): List<String> = when {
+        emojiSearchActive -> emojiResults
+        emojiCategory == 0 -> recentEmojis
+        else -> EmojiData.emojis(emojiCategory - 1)
+    }
+
+    private fun runEmojiSearch() {
+        emojiScrollY = 0f
+        emojiResults = if (emojiQuery.isBlank()) emptyList() else {
+            val all = EmojiData.allEmojis()
+            RustCore.emojiSearchSafe(emojiQuery)
+                .mapNotNull { all.getOrNull(it) }
+        }
+        invalidate()
+    }
+
+    private fun setEmojiSearch(active: Boolean) {
+        emojiSearchActive = active
+        if (!active) {
+            emojiQuery = ""
+            emojiResults = emptyList()
+        }
+        emojiScrollY = 0f
+        stopFling()
+        layoutKeys()
+        invalidate()
+    }
 
     private fun drawEmojiTabs(canvas: Canvas) {
+        if (emojiSearchActive) {
+            // Search field: magnifier, query (or placeholder), close X.
+            scratchRect.set(10f * density, 5f * density,
+                width - 10f * density, barH - 5f * density)
+            canvas.drawRoundRect(scratchRect, corner, corner, keyPaint)
+            Icons.draw(canvas, KbIcon.SEARCH, 30f * density, barH / 2,
+                20f * density, fadeColor(theme.muted))
+            barTextPaint.textSize = 15f * density
+            barTextPaint.textAlign = Paint.Align.LEFT
+            val ty = barH / 2 - (barTextPaint.descent() + barTextPaint.ascent()) / 2
+            if (emojiQuery.isEmpty()) {
+                barTextPaint.color = theme.muted
+                canvas.drawText("Search emoji", 48f * density, ty, barTextPaint)
+            } else {
+                barTextPaint.color = theme.text
+                canvas.drawText(emojiQuery, 48f * density, ty, barTextPaint)
+            }
+            barTextPaint.textAlign = Paint.Align.CENTER
+            Icons.draw(canvas, KbIcon.CLOSE, width - 28f * density, barH / 2,
+                20f * density, fadeColor(theme.text))
+            return
+        }
         val tabs = TAB_ICONS.size // Recent + 9 categories
-        val tabW = width / tabs.toFloat()
+        val tabW = (width - 48f * density) / tabs.toFloat()
         for (i in 0 until tabs) {
             val cx = tabW * i + tabW / 2
             if (i == emojiCategory) {
@@ -1719,10 +1842,14 @@ class KeyboardView(context: Context) : View(context) {
                 fadeColor(if (i == emojiCategory) accentColor else theme.muted)
             )
         }
+        Icons.draw(canvas, KbIcon.SEARCH, width - 24f * density, barH / 2,
+            22f * density, fadeColor(theme.text))
     }
 
     private fun emojiGridTop() = barH
-    private fun emojiGridBottom() = height - rowH - gapV * 2
+    private fun emojiGridBottom() =
+        if (emojiSearchActive) barH + emojiCellH() * 2
+        else height - rowH - gapV * 2
     private fun emojiCellW() = width / 8f
     private fun emojiCellH() = 52f * density
 
@@ -1734,8 +1861,12 @@ class KeyboardView(context: Context) : View(context) {
             barTextPaint.color = theme.muted
             barTextPaint.textSize = 15f * density
             canvas.drawText(
-                if (banglaMode) "এখনো কোনো সাম্প্রতিক ইমোজি নেই"
-                else "No recent emojis yet",
+                when {
+                    emojiSearchActive && emojiQuery.isBlank() -> "Type to search emoji"
+                    emojiSearchActive -> "No emoji found"
+                    banglaMode -> "এখনো কোনো সাম্প্রতিক ইমোজি নেই"
+                    else -> "No recent emojis yet"
+                },
                 width / 2f, (top + bottom) / 2, barTextPaint)
             return
         }
@@ -1854,6 +1985,24 @@ class KeyboardView(context: Context) : View(context) {
     }
 
     private fun fireKey(key: Key, pointerId: Int) {
+        if (emojiSearchActive) {
+            // Search typing stays inside the panel; nothing reaches
+            // the editor until an emoji is picked.
+            when (key.action) {
+                "DEL" -> if (emojiQuery.isNotEmpty()) {
+                    emojiQuery = emojiQuery.dropLast(1); runEmojiSearch()
+                }
+                "SPACE" -> if (emojiQuery.length < 32) {
+                    emojiQuery += " "; runEmojiSearch()
+                }
+                "ENTER", "EMOJI", "ABC" -> setEmojiSearch(false)
+                "SHIFT", "LANG", "SYM", "SYM2" -> { /* ignored in search */ }
+                else -> if (key.isLetter && emojiQuery.length < 32) {
+                    emojiQuery += key.action.lowercase(); runEmojiSearch()
+                }
+            }
+            return
+        }
         val l = listener ?: return
         // A text-editing key from another finger invalidates a held
         // space gesture's accounting (restore/rollback gated off).
@@ -1917,7 +2066,7 @@ class KeyboardView(context: Context) : View(context) {
         // keyboard preview is unchanged. Long-press alternates on
         // the pad still open their picker — that is how = _ ( ) :
         // are reached, a different mechanism from this bubble.
-        if (mode == KbMode.NUMPAD || !settings.previewOn ||
+        if (mode == KbMode.NUMPAD || emojiSearchActive || !settings.previewOn ||
             p.key.action.length != 1) {
             previewText = null; previewPointerId = -1; return
         }
@@ -1975,9 +2124,16 @@ class KeyboardView(context: Context) : View(context) {
         }
         if (y < barH) {
             when {
+                mode == KbMode.EMOJI && emojiSearchActive -> {
+                    if (x > width - 56f * density) setEmojiSearch(false)
+                }
+                mode == KbMode.EMOJI && x > width - 48f * density -> {
+                    setEmojiSearch(true)
+                }
                 mode == KbMode.EMOJI -> {
                     val tabs = TAB_ICONS.size
-                    val idx = (x / (width / tabs.toFloat())).toInt().coerceIn(0, tabs - 1)
+                    val idx = (x / ((width - 48f * density) / tabs.toFloat()))
+                        .toInt().coerceIn(0, tabs - 1)
                     if (idx != emojiCategory) {
                         emojiCategory = idx
                         emojiScrollY = 0f
@@ -2016,8 +2172,14 @@ class KeyboardView(context: Context) : View(context) {
                     if (items[idx].id == "MIC") markSpaceInconsistent()
                     onToolbarTap(items[idx].id)
                 }
+                undoAvailable && x > width - 46f * density -> {
+                    markSpaceInconsistent()
+                    listener?.onUndoDelete()
+                }
                 suggestions.isNotEmpty() && composingPreview.isEmpty() -> {
-                    val slot = (x / (width / 3f)).toInt().coerceIn(0, 2)
+                    val availW = if (undoAvailable) width - 46f * density
+                        else width.toFloat()
+                    val slot = (x / (availW / 3f)).toInt().coerceIn(0, 2)
                     val idx = SLOT_INDEX[slot]
                     if (idx in suggestions.indices) {
                         markSpaceInconsistent()
@@ -2032,6 +2194,7 @@ class KeyboardView(context: Context) : View(context) {
             clipTouchActive = true
             clipPointerId = pointerId
             clipTouchStartY = y
+            clipTouchStartX = x
             clipScrollStart = clipScrollY
             clipMoved = 0f
             clipLongPressed = false
@@ -2112,7 +2275,7 @@ class KeyboardView(context: Context) : View(context) {
         // another key landing first flushes it early (see
         // flushDeferredSpace) so typing order never flips.
         var deferSpace = false
-        if (p.key.action == "SPACE" && spacePointerId < 0) {
+        if (p.key.action == "SPACE" && spacePointerId < 0 && !emojiSearchActive) {
             resetSpaceGesture()
             spacePointerId = pointerId
             spaceStartX = x
@@ -2149,7 +2312,12 @@ class KeyboardView(context: Context) : View(context) {
                         pointerKeys[pointerId]?.key?.action != "DEL") return
                     val held = System.currentTimeMillis() - startTime
                     markSpaceInconsistent() // deleting under a held swipe
-                    if (held > 1500) {
+                    if (emojiSearchActive) {
+                        if (emojiQuery.isNotEmpty()) {
+                            emojiQuery = emojiQuery.dropLast(1); runEmojiSearch()
+                        }
+                        handler.postDelayed(this, 60)
+                    } else if (held > 1500) {
                         listener?.onBackspaceWord() // long hold: delete whole words
                         handler.postDelayed(this, 180)
                     } else {
@@ -2183,7 +2351,7 @@ class KeyboardView(context: Context) : View(context) {
                 else listener?.onPasteClipboard()
             }
             handler.postDelayed(longPressRunnable!!, 400L)
-        } else if (p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
+        } else if (!emojiSearchActive && p.key.alternates.isNotEmpty() && altPopup.isEmpty()) {
             // ?123 opens the symbols layout only (tap or long-press);
             // the number pad opens from the toolbar 123 icon or
             // auto-detect in numeric fields, never from ?123.
@@ -2243,7 +2411,13 @@ class KeyboardView(context: Context) : View(context) {
                 // can't eat a digit and a slide leaves no stray
                 // space. Already flushed early = already inserted.
                 if (!cancelled && !flushed && !slid &&
-                    (!swiped || atCentre)) listener?.onSpace()
+                    (!swiped || atCentre)) {
+                    if (emojiSearchActive) {
+                        if (emojiQuery.length < 32) {
+                            emojiQuery += " "; runEmojiSearch()
+                        }
+                    } else listener?.onSpace()
+                }
             } else if (swiped && atCentre && restoreOwed && !cancelled) {
                 // Swiped back to centre: restore the taken-back
                 // space — only if it was really removed (not kept
@@ -2263,10 +2437,15 @@ class KeyboardView(context: Context) : View(context) {
             if (!cancelled && !clipLongPressed && clipMoved < 10f * density &&
                 clipPressedIndex in clipboardItems.indices) {
                 val item = clipboardItems[clipPressedIndex]
-                // setMode cancels+rolls back a held space swipe
-                // first; the paste then lands in restored state.
-                setMode(KbMode.ALPHA)
-                listener?.onClipboardPaste(item)
+                if (clipTouchStartX > width - 56f * density) {
+                    // Pin zone: toggle pin, stay in the panel.
+                    listener?.onClipboardTogglePin(item)
+                } else {
+                    // setMode cancels+rolls back a held space swipe
+                    // first; the paste then lands in restored state.
+                    setMode(KbMode.ALPHA)
+                    listener?.onClipboardPaste(item)
+                }
             }
             clipPressedIndex = -1
             clipTouchActive = false; clipPointerId = -1

@@ -128,6 +128,12 @@ use avro_data::{MatchType, Scope, CASE_SENSITIVE, CONSONANTS, PATTERNS, VOWELS};
 mod bangla_dict;
 use bangla_dict::{BANGLA_RANK, BANGLA_WORDS};
 
+mod personal;
+mod clip;
+mod emoji;
+mod emoji_names;
+mod undo;
+
 fn is_vowel(c: char) -> bool {
     VOWELS.contains(c.to_ascii_lowercase())
 }
@@ -752,7 +758,11 @@ type JString = *mut std::ffi::c_void;
 const MAX_JNI_UNITS: usize = 256;
 
 fn utf16_to_string(units: &[u16]) -> String {
-    let units = &units[..units.len().min(MAX_JNI_UNITS)];
+    utf16_to_string_capped(units, MAX_JNI_UNITS)
+}
+
+fn utf16_to_string_capped(units: &[u16], cap: usize) -> String {
+    let units = &units[..units.len().min(cap)];
     let mut out = String::with_capacity(units.len());
     for r in char::decode_utf16(units.iter().copied()) {
         out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
@@ -783,6 +793,12 @@ unsafe fn vtable(env: JNIEnv) -> *const *const std::ffi::c_void {
 /// `env` must be a valid JNIEnv pointer and `s` a valid jstring
 /// or null.
 unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> Option<String> {
+    unsafe { jstring_to_string_capped(env, s, MAX_JNI_UNITS) }
+}
+
+/// # Safety
+/// Same contract as [jstring_to_string]; [cap] bounds the copy.
+unsafe fn jstring_to_string_capped(env: JNIEnv, s: JString, cap: usize) -> Option<String> {
     if s.is_null() {
         return Some(String::new());
     }
@@ -802,8 +818,8 @@ unsafe fn jstring_to_string(env: JNIEnv, s: JString) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
-        let units = std::slice::from_raw_parts(ptr, len.min(MAX_JNI_UNITS));
-        let out = utf16_to_string(units);
+        let units = std::slice::from_raw_parts(ptr, len.min(cap));
+        let out = utf16_to_string_capped(units, cap);
         release(env, s, ptr);
         Some(out)
     }
@@ -877,6 +893,32 @@ unsafe fn jni_call(
     })
 }
 
+/// Like [jni_call] but with a larger input cap, for the personal
+/// dictionary blob (bounded by its own entry caps: 4000 lines).
+///
+/// # Safety
+/// Same contract as [jni_call].
+unsafe fn jni_call_big(
+    env: JNIEnv,
+    input: JString,
+    compute: impl FnOnce(&str) -> String,
+) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = match guarded(
+        || Some(String::new()),
+        || unsafe { jstring_to_string_capped(env, input, 262_144) },
+    ) {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let out = guarded(String::new, || compute(&s));
+    guarded(std::ptr::null_mut, || unsafe {
+        string_to_jstring(env, &out)
+    })
+}
+
 /// # Safety
 /// Called by the JVM with a valid JNIEnv and jstring (or null).
 #[no_mangle]
@@ -923,6 +965,250 @@ pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_suggestBangla(
             env,
             roman,
             |s| join_lines(suggest_bangla_refs(s).as_slice()),
+            |_| String::new(),
+        )
+    }
+}
+
+// ---- personal dictionary / next-word (see personal.rs) ----
+// Inputs pack two fields with a tab ("prev\tword") so every entry
+// reuses the single-string jni_call path; words never contain tabs.
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_learnWord(
+    env: JNIEnv,
+    _class: JObject,
+    input: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            input,
+            |s| {
+                let (prev, word) = s.split_once('\t').unwrap_or(("", s));
+                personal::learn(prev, word);
+                String::new()
+            },
+            |_| String::new(),
+        )
+    }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_personalSuggest(
+    env: JNIEnv,
+    _class: JObject,
+    prefix: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            prefix,
+            |s| personal::suggest_prefix(s, 3).join("\n"),
+            |_| String::new(),
+        )
+    }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_nextWords(
+    env: JNIEnv,
+    _class: JObject,
+    prev: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            prev,
+            |s| personal::next_words(s, 3).join("\n"),
+            |_| String::new(),
+        )
+    }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_dictLoad(
+    env: JNIEnv,
+    _class: JObject,
+    data: JString,
+) -> JString {
+    unsafe {
+        jni_call_big(env, data, |s| {
+            personal::load(s);
+            String::new()
+        })
+    }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_dictSerialize(
+    env: JNIEnv,
+    _class: JObject,
+    _input: JString,
+) -> JString {
+    unsafe { jni_call(env, _input, |_| personal::serialize(), |_| String::new()) }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_dictClear(
+    env: JNIEnv,
+    _class: JObject,
+    _input: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            _input,
+            |_| {
+                personal::clear();
+                String::new()
+            },
+            |_| String::new(),
+        )
+    }
+}
+
+// ---- undo delete (see undo.rs) ----
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_undoPush(
+    env: JNIEnv,
+    _class: JObject,
+    deleted: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            deleted,
+            |s| {
+                // "nowMs\tdeleted" — deleted text may contain tabs.
+                let (now, deleted) = s.split_once('\t').unwrap_or(("0", s));
+                undo::push(deleted, clip::parse_i64(now).max(0) as u64);
+                if undo::has() { "1".into() } else { String::new() }
+            },
+            |_| String::new(),
+        )
+    }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_undoTake(
+    env: JNIEnv,
+    _class: JObject,
+    _input: JString,
+) -> JString {
+    unsafe { jni_call(env, _input, |_| undo::take(), |_| String::new()) }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_undoClear(
+    env: JNIEnv,
+    _class: JObject,
+    _input: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            _input,
+            |_| {
+                undo::clear();
+                String::new()
+            },
+            |_| String::new(),
+        )
+    }
+}
+
+// ---- clipboard decisions (see clip.rs) ----
+// Input packs "ttlHours\tnowMs\tmeta" (meta = "pin,ts;pin,ts").
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_clipKeep(
+    env: JNIEnv,
+    _class: JObject,
+    input: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            input,
+            |s| {
+                let mut it = s.splitn(3, '\t');
+                let ttl: i64 = it.next().map(clip::parse_i64).unwrap_or(0);
+                let now: i64 = it.next().map(clip::parse_i64).unwrap_or(0);
+                let meta = it.next().unwrap_or("");
+                clip::keep_indices_packed(meta, now, ttl)
+            },
+            |_| String::new(),
+        )
+    }
+}
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_clipCanPin(
+    env: JNIEnv,
+    _class: JObject,
+    input: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            input,
+            |s| {
+                let n: usize = clip::parse_i64(s).max(0) as usize;
+                if clip::can_pin(n) { "1".into() } else { String::new() }
+            },
+            |_| String::new(),
+        )
+    }
+}
+
+// ---- emoji search (see emoji.rs) ----
+
+/// # Safety
+/// Called by the JVM with a valid JNIEnv and jstring (or null).
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_nakib_halkaboard_RustCore_emojiSearch(
+    env: JNIEnv,
+    _class: JObject,
+    query: JString,
+) -> JString {
+    unsafe {
+        jni_call(
+            env,
+            query,
+            |s| {
+                let mut out = String::new();
+                for i in emoji::search(s) {
+                    if !out.is_empty() {
+                        out.push(',');
+                    }
+                    clip::push_usize(&mut out, i);
+                }
+                out
+            },
             |_| String::new(),
         )
     }

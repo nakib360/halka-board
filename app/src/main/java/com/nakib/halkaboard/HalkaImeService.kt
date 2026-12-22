@@ -18,6 +18,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.widget.Toast
 import org.json.JSONArray
+import org.json.JSONObject
 import java.lang.ref.WeakReference
 
 /**
@@ -81,13 +82,23 @@ class HalkaImeService : InputMethodService(), KeyListener {
     private var lastBnPrefix: String? = null
     private var lastBnSuggestions: List<String> = emptyList()
 
+    // Personal dictionary (Rust core logic, Kotlin persists the
+    // blob). Loaded lazily on first learn/query so a keyboard that
+    // is only opened for a password field never touches it.
+    private var dictLoaded = false
+    private var dictDirty = false
+    private var learnsSinceSave = 0
+    private var lastCommittedWord = ""
+    private var nextWordMode = false
+
     // double-space -> period tracking
     private var lastWasSpace = false
     private var lastSpaceTime = 0L
 
     // clipboard history (local prefs only, newest first, max 10)
     private var clipboardManager: ClipboardManager? = null
-    private val clipHistory = mutableListOf<String>()
+    private class ClipItem(val text: String, var pinned: Boolean, var ts: Long)
+    private val clipHistory = mutableListOf<ClipItem>()
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         syncClipboard()
     }
@@ -108,6 +119,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     override fun onDestroy() {
+        saveDictIfDirty()
         inputViewShowing = false
         sensitiveField = true
         composing.clear()
@@ -179,6 +191,9 @@ class HalkaImeService : InputMethodService(), KeyListener {
             lastWasSpace = false
             lastSuggestPrefix = null
             lastBnPrefix = null
+            lastCommittedWord = ""
+            nextWordMode = false
+            clearUndo()
             selectionStart = -1
             selectionEnd = -1
             keyboardView?.setComposingPreview("")
@@ -190,7 +205,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         val view = KeyboardView(this)
         view.listener = this
         if (banglaMode) view.setBanglaMode(true)
-        view.setClipboardItems(clipHistory.toList())
+        view.setClipboardItems(clipHistory.map { it.text }, clipHistory.map { it.pinned })
         // A recreated view starts in ALPHA; if the current field is
         // numeric, open straight on the pad instead of flashing letters
         // (onStartInputView re-checks with fresh settings).
@@ -217,7 +232,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         // not resurrect it in the panel or on the next save.
         // (loadClipHistory also enforces the opt-in off state.)
         loadClipHistory()
-        keyboardView?.setClipboardItems(clipHistory.toList())
+        pushClipItemsToView()
         inputViewShowing = true
         keyboardView?.applySettings(settings)
         if (Build.VERSION.SDK_INT >= 26 && settings.vibrationMs > 0) {
@@ -229,6 +244,9 @@ class HalkaImeService : InputMethodService(), KeyListener {
         lastWasSpace = false
         lastSuggestPrefix = null
         lastBnPrefix = null
+        lastCommittedWord = ""
+        nextWordMode = false
+        clearUndo()
         selectionStart = -1
         selectionEnd = -1
         keyboardView?.setSuggestions(emptyList())
@@ -296,6 +314,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        saveDictIfDirty()
         inputViewShowing = false
         keyboardView?.dismissPopups()
         commitComposing()
@@ -321,6 +340,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     }
 
     override fun onWindowHidden() {
+        saveDictIfDirty()
         inputViewShowing = false
         keyboardView?.dismissPopups()
         commitComposing()
@@ -425,7 +445,30 @@ class HalkaImeService : InputMethodService(), KeyListener {
         if (settings.clipboardOn) return
         clipHistory.clear()
         KbSettings.clearClipHistory(this)
-        keyboardView?.setClipboardItems(emptyList())
+        keyboardView?.setClipboardItems(emptyList(), emptyList())
+    }
+
+    private fun pushClipItemsToView() {
+        keyboardView?.setClipboardItems(
+            clipHistory.map { it.text }, clipHistory.map { it.pinned })
+    }
+
+    /**
+     * Pin/expiry/order/cap decisions are Rust's (clip.rs); Kotlin
+     * sends only pin+timestamp metadata. If the core is unavailable
+     * everything is kept — never delete blindly.
+     */
+    private fun applyClipRules() {
+        if (clipHistory.isEmpty()) return
+        val meta = clipHistory.joinToString(";") {
+            (if (it.pinned) "1" else "0") + "," + it.ts
+        }
+        val keep = RustCore.clipKeepSafe(
+            meta, System.currentTimeMillis(), settings.clipAutoClearHours)
+            ?: return
+        val kept = keep.mapNotNull { clipHistory.getOrNull(it) }
+        clipHistory.clear()
+        clipHistory.addAll(kept)
     }
 
     private fun loadClipHistory() {
@@ -440,13 +483,33 @@ class HalkaImeService : InputMethodService(), KeyListener {
         } catch (_: Exception) { null } ?: return
         try {
             val arr = JSONArray(raw)
+            val now = System.currentTimeMillis()
+            var migrated = false
             for (i in 0 until arr.length()) {
-                if (clipHistory.size >= MAX_CLIP_HISTORY) break
                 // Enforce the cap on load too: old/corrupt entries must
                 // not resurrect an oversized history.
-                val s = arr.optString(i).take(MAX_CLIP_CHARS)
-                if (s.isNotEmpty() && s !in clipHistory) clipHistory.add(s)
+                val obj = arr.optJSONObject(i)
+                val text: String
+                val pinned: Boolean
+                val ts: Long
+                if (obj != null) {
+                    text = obj.optString("t").take(MAX_CLIP_CHARS)
+                    pinned = obj.optBoolean("p", false)
+                    ts = obj.optLong("ts", 0L)
+                } else {
+                    // Legacy plain-string entry (pre-pin versions):
+                    // stamp it now so auto-clear counts from the
+                    // upgrade, never wiping existing history at once.
+                    text = arr.optString(i).take(MAX_CLIP_CHARS)
+                    pinned = false
+                    ts = now
+                    migrated = true
+                }
+                if (text.isNotEmpty() && clipHistory.none { it.text == text })
+                    clipHistory.add(ClipItem(text, pinned, ts))
             }
+            applyClipRules()
+            if (migrated) saveClipHistory() else pushClipItemsToView()
         } catch (_: Exception) { /* corrupt history: start fresh */ }
     }
 
@@ -455,13 +518,17 @@ class HalkaImeService : InputMethodService(), KeyListener {
             enforceClipboardPrivacy()
             return
         }
-        while (clipHistory.size > MAX_CLIP_HISTORY)
-            clipHistory.removeAt(clipHistory.size - 1)
+        applyClipRules()
         val arr = JSONArray()
-        for (s in clipHistory) arr.put(s.take(MAX_CLIP_CHARS))
+        for (item in clipHistory) {
+            arr.put(JSONObject()
+                .put("t", item.text.take(MAX_CLIP_CHARS))
+                .put("p", item.pinned)
+                .put("ts", item.ts))
+        }
         getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE).edit()
             .putString("clip_history", arr.toString()).apply()
-        keyboardView?.setClipboardItems(clipHistory.toList())
+        pushClipItemsToView()
     }
 
     /**
@@ -514,13 +581,96 @@ class HalkaImeService : InputMethodService(), KeyListener {
             if (sensitive) return
             val capped = cappedClipText(clip) ?: return
             if (capped.isBlank()) return
-            if (clipHistory.firstOrNull() == capped) return
-            clipHistory.remove(capped)
-            clipHistory.add(0, capped)
-            while (clipHistory.size > MAX_CLIP_HISTORY)
-                clipHistory.removeAt(clipHistory.size - 1)
+            val existing = clipHistory.firstOrNull { it.text == capped }
+            if (existing != null && clipHistory.firstOrNull() === existing &&
+                !existing.pinned) {
+                existing.ts = System.currentTimeMillis()
+                return
+            }
+            // Re-copying a pinned text keeps its pin; the item moves
+            // to the front of its group via the Rust ordering.
+            clipHistory.remove(existing)
+            clipHistory.add(0, ClipItem(
+                capped, existing?.pinned ?: false,
+                System.currentTimeMillis()))
             saveClipHistory()
         } catch (_: Exception) { /* clipboard may be unavailable */ }
+    }
+
+    // ---------- personal dictionary / next-word ----------
+    private fun ensureDictLoaded() {
+        if (dictLoaded) return
+        dictLoaded = true
+        val blob = try {
+            getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE)
+                .getString("personal_dict", null)
+        } catch (_: Exception) { null }
+        if (!blob.isNullOrEmpty()) RustCore.dictLoadSafe(blob)
+    }
+
+    private fun saveDictIfDirty() {
+        if (!dictDirty) return
+        dictDirty = false
+        learnsSinceSave = 0
+        try {
+            getSharedPreferences(KbSettings.PREFS, Context.MODE_PRIVATE)
+                .edit().putString("personal_dict", RustCore.dictSerializeSafe())
+                .apply()
+        } catch (_: Exception) { /* prefs unavailable: keep in-memory only */ }
+    }
+
+    /**
+     * Learn one committed word (Rust validates/normalizes/ranks).
+     * Never from a password field, never when learning is off.
+     */
+    private fun learnCommitted(raw: String) {
+        if (sensitiveField || !settings.learnWordsOn) return
+        val word = raw.trim().trimEnd('।', '.', ',', '!', '?', ':', ';')
+        if (word.length < 2) return
+        ensureDictLoaded()
+        RustCore.learnWordSafe(lastCommittedWord, word)
+        lastCommittedWord = word
+        dictDirty = true
+        if (++learnsSinceSave >= 20) saveDictIfDirty()
+    }
+
+    /** After a word + space, offer learned next words in the bar. */
+    private fun showNextWords(): Boolean {
+        nextWordMode = false
+        if (sensitiveField || !settings.learnWordsOn ||
+            !settings.suggestionBarOn || lastCommittedWord.isEmpty()) return false
+        ensureDictLoaded()
+        val words = RustCore.nextWordsSafe(lastCommittedWord)
+        if (words.isEmpty()) return false
+        nextWordMode = true
+        keyboardView?.setSuggestions(words)
+        return true
+    }
+
+    // ---------- undo delete (Rust buffer) ----------
+    private fun pushUndo(deleted: CharSequence) {
+        if (sensitiveField || deleted.isEmpty()) return
+        val available = RustCore.undoPushSafe(deleted.toString())
+        keyboardView?.setUndoAvailable(available)
+    }
+
+    private fun clearUndo() {
+        RustCore.undoClearSafe()
+        keyboardView?.setUndoAvailable(false)
+    }
+
+    override fun onUndoDelete() {
+        buzz()
+        val ic = currentInputConnection ?: return
+        if (sensitiveField) { clearUndo(); return }
+        commitComposing(ic)
+        val text = RustCore.undoTakeSafe()
+        keyboardView?.setUndoAvailable(false)
+        if (text.isEmpty()) return
+        lastWasSpace = false
+        try { ic.commitText(text, 1) } catch (_: Exception) { return }
+        clearCurrentWord()
+        keyboardView?.setSuggestions(emptyList())
     }
 
     // ---------- composing (Bangla) ----------
@@ -547,7 +697,12 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 if (roman == lastBnPrefix) {
                     keyboardView?.setSuggestions(lastBnSuggestions)
                 } else {
-                    val result = (listOf(bn) + RustCore.suggestBanglaSafe(roman)).take(3)
+                    ensureDictLoaded()
+                    val personal = if (settings.learnWordsOn)
+                        RustCore.personalSuggestSafe(bn) else emptyList()
+                    val result = (listOf(bn) + personal +
+                        RustCore.suggestBanglaSafe(roman))
+                        .distinct().take(3)
                     lastBnPrefix = roman
                     lastBnSuggestions = result
                     keyboardView?.setSuggestions(result)
@@ -578,6 +733,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         try {
             if (!ic.commitText(text, 1)) ic.finishComposingText()
         } catch (_: Exception) { /* editor gone: drop, never retry elsewhere */ }
+        learnCommitted(text)
     }
 
     // ---------- suggestions (English) ----------
@@ -592,10 +748,15 @@ class HalkaImeService : InputMethodService(), KeyListener {
             keyboardView?.setSuggestions(lastSuggestions)
             return
         }
+        nextWordMode = false
+        ensureDictLoaded()
+        val personal = if (settings.learnWordsOn)
+            RustCore.personalSuggestSafe(prefix) else emptyList()
         val found = RustCore.suggestSafe(prefix)
-        // Gboard-style: the exact typed word first, then completions
-        val result = (if (found.firstOrNull() == prefix) found
-            else listOf(prefix) + found.filter { it != prefix }).take(3)
+        // Gboard-style: exact typed word center, learned words
+        // first on the sides, then dictionary completions.
+        val result = (listOf(prefix) + personal + found)
+            .distinct().take(3)
         lastSuggestPrefix = prefix
         lastSuggestions = result
         keyboardView?.setSuggestions(result)
@@ -604,6 +765,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
     // ---------- KeyListener ----------
     override fun onText(text: String) {
         buzz()
+        clearUndo() // typing again ends the undo window
         val ic = currentInputConnection ?: return
         lastWasSpace = false
         if (autoShiftArmed && text.length == 1 && text[0].isLetter())
@@ -662,6 +824,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
                     currentWord.append(text.lowercase())
                 }
             } else {
+                if (currentWord.isNotEmpty()) learnCommitted(currentWord.toString())
                 clearCurrentWord()
             }
             updateSuggestions()
@@ -688,6 +851,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     override fun onSpace() {
         buzz()
+        clearUndo()
         val ic = currentInputConnection ?: return
         commitComposing(ic)
         val now = System.currentTimeMillis()
@@ -712,14 +876,20 @@ class HalkaImeService : InputMethodService(), KeyListener {
         ic.commitText(" ", 1)
         lastWasSpace = true
         lastSpaceTime = now
+        if (!banglaMode && currentWord.isNotEmpty())
+            learnCommitted(currentWord.toString())
         clearCurrentWord()
-        keyboardView?.setSuggestions(emptyList())
+        if (!showNextWords()) keyboardView?.setSuggestions(emptyList())
         maybeAutoCapitalize()
     }
 
     override fun onEnter() {
         buzz()
+        clearUndo()
         commitComposing()
+        if (!banglaMode && currentWord.isNotEmpty())
+            learnCommitted(currentWord.toString())
+        lastCommittedWord = ""
         clearCurrentWord()
         lastWasSpace = false
         keyboardView?.setSuggestions(emptyList())
@@ -748,7 +918,10 @@ class HalkaImeService : InputMethodService(), KeyListener {
         val lo = minOf(selectionStart, selectionEnd)
         val hi = maxOf(selectionStart, selectionEnd)
         if (lo >= 0 && hi > lo) {
+            val selected = if (sensitiveField) null else
+                try { ic.getSelectedText(0) } catch (_: Exception) { null }
             try { ic.commitText("", 1) } catch (_: Exception) { /* editor gone */ }
+            if (!selected.isNullOrEmpty()) pushUndo(selected)
             selectionStart = lo
             selectionEnd = lo
             clearCurrentWord()
@@ -759,6 +932,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
             val selected = try { ic.getSelectedText(0) } catch (_: Exception) { null }
             if (!selected.isNullOrEmpty()) {
                 try { ic.commitText("", 1) } catch (_: Exception) { /* editor gone */ }
+                pushUndo(selected)
                 clearCurrentWord()
                 keyboardView?.setSuggestions(emptyList())
                 return true
@@ -826,7 +1000,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
             val ok = try {
                 ic.deleteSurroundingText(before.length - start, 0)
             } catch (_: Exception) { false }
-            if (!ok) sendDeleteKey(ic)
+            if (!ok) sendDeleteKey(ic) else pushUndo(deleted)
             // Keep the English suggestion word in sync only when the
             // deleted cluster is the single letter it tracked; any
             // other cluster (emoji, Bangla, punctuation) ends the
@@ -898,9 +1072,11 @@ class HalkaImeService : InputMethodService(), KeyListener {
                 window *= 4
                 continue
             }
-            try {
+            val deletedWord = before.subSequence(i, before.length)
+            val ok = try {
                 ic.deleteSurroundingText(before.length - i, 0)
-            } catch (_: Exception) { /* editor gone */ }
+            } catch (_: Exception) { false }
+            if (ok) pushUndo(deletedWord)
             clearCurrentWord()
             keyboardView?.setSuggestions(emptyList())
             return
@@ -909,22 +1085,36 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     override fun onSuggestion(word: String) {
         buzz()
+        clearUndo()
         lastWasSpace = false
         val ic = currentInputConnection ?: return
+        if (nextWordMode) {
+            // Predicted next word: insert as-is, then chain the
+            // prediction for the word after it.
+            nextWordMode = false
+            ic.commitText("$word ", 1)
+            learnCommitted(word)
+            clearCurrentWord()
+            if (!showNextWords()) keyboardView?.setSuggestions(emptyList())
+            maybeAutoCapitalize()
+            return
+        }
         if (banglaMode) {
             // commitText replaces the composing region; no
             // deleteSurroundingText (currentWord is English-only)
             composing.clear()
             lastBnPrefix = null
             ic.commitText("$word ", 1)
+            learnCommitted(word)
             keyboardView?.setComposingPreview("")
-            keyboardView?.setSuggestions(emptyList())
+            if (!showNextWords()) keyboardView?.setSuggestions(emptyList())
             return
         }
         if (currentWord.isNotEmpty()) ic.deleteSurroundingText(currentWord.length, 0)
         ic.commitText("$word ", 1)
+        learnCommitted(word)
         clearCurrentWord()
-        keyboardView?.setSuggestions(emptyList())
+        if (!showNextWords()) keyboardView?.setSuggestions(emptyList())
     }
 
     override fun previewText(text: String): String {
@@ -1052,7 +1242,7 @@ class HalkaImeService : InputMethodService(), KeyListener {
         keyboardView?.applySettings(settings)
         loadClipHistory()
         syncClipboard()
-        keyboardView?.setClipboardItems(clipHistory.toList())
+        pushClipItemsToView()
     }
 
     override fun onClipboardPaste(text: String) {
@@ -1068,13 +1258,30 @@ class HalkaImeService : InputMethodService(), KeyListener {
 
     override fun onClipboardDelete(text: String) {
         buzz()
-        clipHistory.remove(text)
+        // Explicit long-press delete removes even a pinned item;
+        // pin protects from auto-clear and clear-all, not from the
+        // user's own delete gesture.
+        clipHistory.removeAll { it.text == text }
         saveClipHistory()
     }
 
     override fun onClipboardClear() {
         buzz()
-        clipHistory.clear()
+        clipHistory.removeAll { !it.pinned } // pinned survive clear-all
+        saveClipHistory()
+    }
+
+    override fun onClipboardTogglePin(text: String) {
+        buzz()
+        val item = clipHistory.firstOrNull { it.text == text } ?: return
+        if (!item.pinned &&
+            !RustCore.clipCanPinSafe(clipHistory.count { it.pinned })) {
+            Toast.makeText(this,
+                "Pin limit reached (8). Unpin one first.",
+                Toast.LENGTH_SHORT).show()
+            return
+        }
+        item.pinned = !item.pinned
         saveClipHistory()
     }
 
