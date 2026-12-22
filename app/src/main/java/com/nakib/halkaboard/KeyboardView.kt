@@ -1571,8 +1571,8 @@ class KeyboardView(context: Context) : View(context) {
         ToolbarItem("SETTINGS", KbIcon.SETTINGS),
         ToolbarItem("THEME", KbIcon.THEME),
         ToolbarItem("EMOJI", KbIcon.EMOJI),
-        ToolbarItem("MIC", KbIcon.MIC),
-        ToolbarItem("NUMPAD", KbIcon.HASH) // drawn as "123" icon
+        ToolbarItem("NUMPAD", KbIcon.HASH), // drawn as "123" icon
+        ToolbarItem("MIC", KbIcon.MIC) // mic right after the 123 icon
     )
     private val toolbarNoClip = toolbarWithClip.drop(1)
 

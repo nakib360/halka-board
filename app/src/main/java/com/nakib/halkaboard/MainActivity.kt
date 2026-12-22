@@ -115,7 +115,7 @@ class MainActivity : Activity() {
         buildFeaturesSection(content)
         buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.2.8", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.2.9", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -906,7 +906,7 @@ class MainActivity : Activity() {
         card.addView(divider())
         val checkNow = rowHeader(
             IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
-            tr("Current version: 1.2.8", "বর্তমান version: 1.2.8"),
+            tr("Current version: 1.2.9", "বর্তমান version: 1.2.9"),
             trailing = ChevronView()
         )
         checkNow.isClickable = true
@@ -1546,7 +1546,7 @@ class MainActivity : Activity() {
                 } else {
                     // toolbar-only bar: mini toolbar icons
                     val icons = listOf(KbIcon.CLIPBOARD, KbIcon.SETTINGS, KbIcon.THEME,
-                        KbIcon.EMOJI, KbIcon.MIC, KbIcon.HASH)
+                        KbIcon.EMOJI, KbIcon.HASH, KbIcon.MIC)
                     icons.forEachIndexed { i, icon ->
                         val ix = w * (i + 0.5f) / icons.size
                         val iy = cursorY + barH / 2f
