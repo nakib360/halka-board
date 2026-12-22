@@ -115,7 +115,7 @@ class MainActivity : Activity() {
         buildFeaturesSection(content)
         buildUpdatesSection(content)
         buildAboutSection(content)
-        content.addView(text("HalkaBoard · 1.2.7", 12f, textMuted).apply {
+        content.addView(text("HalkaBoard · 1.2.8", 12f, textMuted).apply {
             gravity = Gravity.CENTER
             setPadding(0, 28.dp(), 0, 0)
         })
@@ -906,7 +906,7 @@ class MainActivity : Activity() {
         card.addView(divider())
         val checkNow = rowHeader(
             IconKind.RESET, tr("Check now", "এখনই যাচাই করো"),
-            tr("Current version: 1.2.7", "বর্তমান version: 1.2.7"),
+            tr("Current version: 1.2.8", "বর্তমান version: 1.2.8"),
             trailing = ChevronView()
         )
         checkNow.isClickable = true
